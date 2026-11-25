@@ -1650,8 +1650,13 @@ reassert_idle:
 	 * An idle-to-idle repick skips ops.update_idle(): restore the hint.
 	 * rq->curr is exact here since this CPU's rq lock is held.
 	 */
+#ifdef SCX_FCP_ANDROID_61
+	if (!prev || !(scx_read_task_flags(prev) & SCX_TASK_QUEUED))
+		set_cpu_idle_state(cpuc, cpu);
+#else
 	if (!prev && is_cpu_idle_now(cpu))
 		set_cpu_idle_state(cpuc, cpu);
+#endif
 }
 
 void BPF_STRUCT_OPS(lavd_runnable, struct task_struct *p, u64 enq_flags)

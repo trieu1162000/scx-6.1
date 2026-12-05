@@ -1,0 +1,4391 @@
+From 25c9b15103b5df915dd6cd37dfc8bd15f25cacbd Mon Sep 17 00:00:00 2001
+From: Nhat-Trieu Huynh-Pham <trieu2.huynh@lge.com>
+Date: Sun, 1 Nov 2026 00:21:20 +0900
+Subject: [PATCH 2/7] sched_ext: Add KMI-clean sched_ext core, kfuncs, and
+ struct_ops type
+
+Android 14 GKI (6.1.145) enforces strict KMI symbol list and task_struct
+ABI checks so prebuilt vendor_boot and vendor_dlkm kernel modules can load
+against boot.img without recompilation.
+
+Define CONFIG_SCHED_CLASS_EXT in kernel/Kconfig.preempt and expose
+struct sched_ext_entity scx in struct task_struct via
+_ANDROID_KABI_REPLACE(ANDROID_OEM_DATA_ARRAY(1, 6), ...) so genksyms
+Module.symvers CRC hashes stay identical while vmlinux BTF exports
+p->scx.{dsq_vtime, slice, weight, flags} for BPF CO-RE relocations.
+Annotate struct_ops trampoline callers with __nocfi for CONFIG_CFI_CLANG,
+use lockless IPI in scx_bpf_kick_cpu() to avoid rq->__lock recursion, and
+register bpf_sched_ext_ops and all scx_bpf_* / bpf_cpumask_* kfuncs.
+
+Change-Id: I3461cb5fd3ae41ec085517039d11540e524a95f1
+---
+ drivers/dma-buf/heaps/Makefile                |    2 +
+ drivers/platform/goldfish/Makefile            |    2 +-
+ .../goldfish/goldfish_address_space.c         | 1009 +++++++++++
+ drivers/platform/goldfish/goldfish_pipe.c     |  324 ++--
+ drivers/platform/goldfish/goldfish_sync.c     |  862 ++++++++++
+ include/linux/sched.h                         |   14 +-
+ include/linux/sched/ext.h                     |  216 +++
+ .../uapi/goldfish/goldfish_address_space.h    |   68 +
+ include/uapi/goldfish/goldfish_sync.h         |   28 +
+ kernel/Kconfig.preempt                        |   29 +
+ kernel/bpf/bpf_struct_ops_types.h             |    2 +
+ kernel/sched/Makefile                         |    2 +
+ kernel/sched/ext.c                            | 1483 +++++++++++++++++
+ 13 files changed, 3920 insertions(+), 121 deletions(-)
+ create mode 100644 drivers/platform/goldfish/goldfish_address_space.c
+ create mode 100644 drivers/platform/goldfish/goldfish_sync.c
+ create mode 100644 include/linux/sched/ext.h
+ create mode 100644 include/uapi/goldfish/goldfish_address_space.h
+ create mode 100644 include/uapi/goldfish/goldfish_sync.h
+ create mode 100644 kernel/sched/ext.c
+
+diff --git a/drivers/dma-buf/heaps/Makefile b/drivers/dma-buf/heaps/Makefile
+index 4d4cd94a3a4a..e3bdcd3fece2 100644
+--- a/drivers/dma-buf/heaps/Makefile
++++ b/drivers/dma-buf/heaps/Makefile
+@@ -3,3 +3,5 @@ obj-$(CONFIG_DMABUF_HEAPS_DEFERRED_FREE) += deferred-free-helper.o
+ obj-$(CONFIG_DMABUF_HEAPS_PAGE_POOL)	+= page_pool.o
+ obj-$(CONFIG_DMABUF_HEAPS_SYSTEM)	+= system_heap.o
+ obj-$(CONFIG_DMABUF_HEAPS_CMA)		+= cma_heap.o
++
++obj-$(CONFIG_X86_64) += system_heap.o
+diff --git a/drivers/platform/goldfish/Makefile b/drivers/platform/goldfish/Makefile
+index 76ba1d571896..e541e04899bd 100644
+--- a/drivers/platform/goldfish/Makefile
++++ b/drivers/platform/goldfish/Makefile
+@@ -2,4 +2,4 @@
+ #
+ # Makefile for Goldfish platform specific drivers
+ #
+-obj-$(CONFIG_GOLDFISH_PIPE)	+= goldfish_pipe.o
++obj-$(CONFIG_GOLDFISH_PIPE)	+= goldfish_pipe.o goldfish_address_space.o goldfish_sync.o
+diff --git a/drivers/platform/goldfish/goldfish_address_space.c b/drivers/platform/goldfish/goldfish_address_space.c
+new file mode 100644
+index 000000000000..e68e44658105
+--- /dev/null
++++ b/drivers/platform/goldfish/goldfish_address_space.c
+@@ -0,0 +1,1009 @@
++// SPDX-License-Identifier: GPL-2.0
++
++
++#include <linux/init.h>
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/wait.h>
++#include <linux/fs.h>
++#include <linux/io.h>
++#include <linux/uaccess.h>
++#include <linux/miscdevice.h>
++
++#include <linux/device.h>
++#include <linux/pci_regs.h>
++#include <linux/pci_ids.h>
++#include <linux/pci.h>
++
++#include <goldfish/goldfish_address_space.h>
++
++MODULE_DESCRIPTION("A Goldfish driver that allocates address space ranges in "
++		   "the guest to populate them later in the host. This allows "
++		   "sharing host's memory with the guest.");
++MODULE_AUTHOR("Roman Kiryanov <rkir@google.com>");
++MODULE_LICENSE("GPL v2");
++
++#define AS_DEBUG 0
++
++#if AS_DEBUG
++	#define AS_DPRINT(fmt, ...) \
++		printk(KERN_ERR "%s:%d " fmt "\n", \
++		       __func__, __LINE__, ##__VA_ARGS__);
++#else
++	#define AS_DPRINT(fmt, ...)
++#endif
++
++enum as_register_id {
++	AS_REGISTER_COMMAND = 0,
++	AS_REGISTER_STATUS = 4,
++	AS_REGISTER_GUEST_PAGE_SIZE = 8,
++	AS_REGISTER_BLOCK_SIZE_LOW = 12,
++	AS_REGISTER_BLOCK_SIZE_HIGH = 16,
++	AS_REGISTER_BLOCK_OFFSET_LOW = 20,
++	AS_REGISTER_BLOCK_OFFSET_HIGH = 24,
++	AS_REGISTER_PING = 28,
++	AS_REGISTER_PING_INFO_ADDR_LOW = 32,
++	AS_REGISTER_PING_INFO_ADDR_HIGH = 36,
++	AS_REGISTER_HANDLE = 40,
++	AS_REGISTER_PHYS_START_LOW = 44,
++	AS_REGISTER_PHYS_START_HIGH = 48,
++	AS_REGISTER_PING_WITH_DATA = 52,
++};
++
++enum as_command_id {
++	AS_COMMAND_ALLOCATE_BLOCK = 1,
++	AS_COMMAND_DEALLOCATE_BLOCK = 2,
++	AS_COMMAND_GEN_HANDLE = 3,
++	AS_COMMAND_DESTROY_HANDLE = 4,
++	AS_COMMAND_TELL_PING_INFO_ADDR = 5,
++};
++
++#define AS_PCI_VENDOR_ID	0x607D
++#define AS_PCI_DEVICE_ID	0xF153
++#define AS_ALLOCATED_BLOCKS_INITIAL_CAPACITY 32
++#define AS_INVALID_HANDLE (~(0))
++
++enum as_pci_bar_id {
++	AS_PCI_CONTROL_BAR_ID = 0,
++	AS_PCI_AREA_BAR_ID = 1,
++};
++
++struct as_device_state {
++	struct miscdevice	miscdevice;
++	struct pci_dev		*dev;
++	struct as_driver_state	*driver_state;
++
++	void __iomem		*io_registers;
++
++	void			*address_area;	/* to claim the address space */
++
++	/* physical address to allocate from */
++	unsigned long		address_area_phys_address;
++
++	struct mutex		registers_lock;	/* protects registers */
++};
++
++struct as_block {
++	u64 offset;
++	u64 size;
++};
++
++struct as_allocated_blocks {
++	struct as_block *blocks;  /* a dynamic array of allocated blocks */
++	int blocks_size;
++	int blocks_capacity;
++	struct mutex blocks_lock; /* protects operations with blocks */
++};
++
++struct as_ping_info_internal {
++	__u64 offset;
++	__u64 size;
++	__u64 metadata;
++	__u32 version;
++	__u32 wait_fd;
++	__u32 wait_flags;
++	__u32 direction;
++	__u64 data_size;
++	__u8 data[0];
++};
++
++struct as_file_state {
++	struct as_device_state *device_state;
++	struct as_allocated_blocks allocated_blocks;
++	struct as_allocated_blocks shared_allocated_blocks;
++	struct as_ping_info_internal *ping_info;
++	struct mutex ping_info_lock;	/* protects ping_info */
++	u32 handle; /* handle generated by the host */
++};
++
++static void __iomem *as_register_address(void __iomem *base,
++					 int offset)
++{
++	WARN_ON(!base);
++
++	return ((char __iomem *)base) + offset;
++}
++
++static void as_write_register(void __iomem *registers,
++			      int offset,
++			      u32 value)
++{
++	writel(value, as_register_address(registers, offset));
++}
++
++static u32 as_read_register(void __iomem *registers, int offset)
++{
++	return readl(as_register_address(registers, offset));
++}
++
++static int as_run_command(struct as_device_state *state, enum as_command_id cmd)
++{
++	WARN_ON(!state);
++
++	as_write_register(state->io_registers, AS_REGISTER_COMMAND, cmd);
++	return -as_read_register(state->io_registers, AS_REGISTER_STATUS);
++}
++
++static void as_ping_impl(struct as_device_state *state, u32 handle)
++{
++	as_write_register(state->io_registers, AS_REGISTER_PING, handle);
++}
++
++static void as_ping_with_data_impl(struct as_device_state *state, u32 handle)
++{
++	as_write_register(state->io_registers, AS_REGISTER_PING_WITH_DATA, handle);
++}
++
++static long
++as_ioctl_allocate_block_locked_impl(struct as_device_state *state,
++				    u64 *size, u64 *offset)
++{
++	long res;
++
++	as_write_register(state->io_registers,
++			  AS_REGISTER_BLOCK_SIZE_LOW,
++			  lower_32_bits(*size));
++	as_write_register(state->io_registers,
++			  AS_REGISTER_BLOCK_SIZE_HIGH,
++			  upper_32_bits(*size));
++
++	res = as_run_command(state, AS_COMMAND_ALLOCATE_BLOCK);
++	if (!res) {
++		u64 low = as_read_register(state->io_registers,
++					   AS_REGISTER_BLOCK_OFFSET_LOW);
++		u64 high = as_read_register(state->io_registers,
++					    AS_REGISTER_BLOCK_OFFSET_HIGH);
++		*offset = low | (high << 32);
++
++		low = as_read_register(state->io_registers,
++				       AS_REGISTER_BLOCK_SIZE_LOW);
++		high = as_read_register(state->io_registers,
++					AS_REGISTER_BLOCK_SIZE_HIGH);
++		*size = low | (high << 32);
++	}
++
++	return res;
++}
++
++static long
++as_ioctl_unallocate_block_locked_impl(struct as_device_state *state, u64 offset)
++{
++	as_write_register(state->io_registers,
++			  AS_REGISTER_BLOCK_OFFSET_LOW,
++			  lower_32_bits(offset));
++	as_write_register(state->io_registers,
++			  AS_REGISTER_BLOCK_OFFSET_HIGH,
++			  upper_32_bits(offset));
++
++	return as_run_command(state, AS_COMMAND_DEALLOCATE_BLOCK);
++}
++
++static int as_blocks_grow_capacity(int old_capacity)
++{
++	WARN_ON(old_capacity < 0);
++
++	return old_capacity + old_capacity;
++}
++
++static int
++as_blocks_insert(struct as_allocated_blocks *allocated_blocks,
++		 u64 offset,
++		 u64 size)
++{
++	int blocks_size;
++
++	if (mutex_lock_interruptible(&allocated_blocks->blocks_lock))
++		return -ERESTARTSYS;
++
++	blocks_size = allocated_blocks->blocks_size;
++
++	WARN_ON(allocated_blocks->blocks_capacity < 1);
++	WARN_ON(allocated_blocks->blocks_capacity <
++		allocated_blocks->blocks_size);
++	WARN_ON(!allocated_blocks->blocks);
++
++	if (allocated_blocks->blocks_capacity == blocks_size) {
++		int new_capacity =
++			as_blocks_grow_capacity(
++				allocated_blocks->blocks_capacity);
++		struct as_block *new_blocks =
++			kcalloc(new_capacity,
++				sizeof(allocated_blocks->blocks[0]),
++				GFP_KERNEL);
++
++		if (!new_blocks) {
++			mutex_unlock(&allocated_blocks->blocks_lock);
++			return -ENOMEM;
++		}
++
++		memcpy(new_blocks, allocated_blocks->blocks,
++		       blocks_size * sizeof(allocated_blocks->blocks[0]));
++
++		kfree(allocated_blocks->blocks);
++		allocated_blocks->blocks = new_blocks;
++		allocated_blocks->blocks_capacity = new_capacity;
++	}
++
++	WARN_ON(blocks_size >= allocated_blocks->blocks_capacity);
++
++	allocated_blocks->blocks[blocks_size] =
++		(struct as_block){ .offset = offset, .size = size };
++	allocated_blocks->blocks_size = blocks_size + 1;
++
++	mutex_unlock(&allocated_blocks->blocks_lock);
++	return 0;
++}
++
++static int
++as_blocks_remove(struct as_allocated_blocks *allocated_blocks, u64 offset)
++{
++	long res = -ENXIO;
++	struct as_block *blocks;
++	int blocks_size;
++	int i;
++
++	if (mutex_lock_interruptible(&allocated_blocks->blocks_lock))
++		return -ERESTARTSYS;
++
++	blocks = allocated_blocks->blocks;
++	WARN_ON(!blocks);
++
++	blocks_size = allocated_blocks->blocks_size;
++	WARN_ON(blocks_size < 0);
++
++	for (i = 0; i < blocks_size; ++i) {
++		if (offset == blocks[i].offset) {
++			int last = blocks_size - 1;
++
++			if (last > i)
++				blocks[i] = blocks[last];
++
++			--allocated_blocks->blocks_size;
++			res = 0;
++			break;
++		}
++	}
++
++	if (res)
++		pr_err("%s: Block not found atoffset: 0x%llx\n",
++			__func__, offset);
++
++	mutex_unlock(&allocated_blocks->blocks_lock);
++	return res;
++}
++
++static int
++as_blocks_check_if_mine(struct as_allocated_blocks *allocated_blocks,
++			u64 offset,
++			u64 size)
++{
++	const u64 end = offset + size;
++	int res = -EPERM;
++	struct as_block *block;
++	int blocks_size;
++
++	if (mutex_lock_interruptible(&allocated_blocks->blocks_lock))
++		return -ERESTARTSYS;
++
++	block = allocated_blocks->blocks;
++	WARN_ON(!block);
++
++	blocks_size = allocated_blocks->blocks_size;
++	WARN_ON(blocks_size < 0);
++
++	for (; blocks_size > 0; --blocks_size, ++block) {
++		u64 block_offset = block->offset;
++		u64 block_end = block_offset + block->size;
++
++		if (offset >= block_offset && end <= block_end) {
++			res = 0;
++			break;
++		}
++	}
++
++	mutex_unlock(&allocated_blocks->blocks_lock);
++	return res;
++}
++
++static int as_open(struct inode *inode, struct file *filp)
++{
++	struct as_file_state *file_state;
++	struct as_device_state *device_state;
++	struct as_ping_info_internal *ping_info;
++	u64 ping_info_phys;
++	u64 ping_info_phys_returned;
++	int err;
++
++	AS_DPRINT("Get free page");
++	ping_info =
++		(struct as_ping_info_internal *)
++		__get_free_page(GFP_KERNEL);
++	ping_info_phys = virt_to_phys(ping_info);
++	AS_DPRINT("Got free page: %p 0x%llx", ping_info,
++		  (unsigned long long)ping_info_phys);
++
++	if (!ping_info) {
++		printk(KERN_ERR "Could not alloc goldfish_address_space command buffer!\n");
++		err = -ENOMEM;
++		goto err_ping_info_alloc_failed;
++	}
++
++	file_state = kzalloc(sizeof(*file_state), GFP_KERNEL);
++	if (!file_state) {
++		err = -ENOMEM;
++		goto err_file_state_alloc_failed;
++	}
++
++	file_state->device_state =
++		container_of(filp->private_data,
++			     struct as_device_state,
++			     miscdevice);
++	device_state = file_state->device_state;
++
++	file_state->allocated_blocks.blocks =
++		kcalloc(AS_ALLOCATED_BLOCKS_INITIAL_CAPACITY,
++				sizeof(file_state->allocated_blocks.blocks[0]),
++				GFP_KERNEL);
++
++	if (!file_state->allocated_blocks.blocks) {
++		err = -ENOMEM;
++		goto err_file_state_blocks_alloc_failed;
++	}
++
++	file_state->shared_allocated_blocks.blocks =
++		kcalloc(
++			AS_ALLOCATED_BLOCKS_INITIAL_CAPACITY,
++			sizeof(file_state->shared_allocated_blocks.blocks[0]),
++			GFP_KERNEL);
++
++	if (!file_state->shared_allocated_blocks.blocks) {
++		err = -ENOMEM;
++		goto err_file_state_blocks_alloc_failed;
++	}
++
++	file_state->allocated_blocks.blocks_size = 0;
++	file_state->allocated_blocks.blocks_capacity =
++		AS_ALLOCATED_BLOCKS_INITIAL_CAPACITY;
++	mutex_init(&file_state->allocated_blocks.blocks_lock);
++
++	file_state->shared_allocated_blocks.blocks_size = 0;
++	file_state->shared_allocated_blocks.blocks_capacity =
++		AS_ALLOCATED_BLOCKS_INITIAL_CAPACITY;
++	mutex_init(&file_state->shared_allocated_blocks.blocks_lock);
++
++	mutex_init(&file_state->ping_info_lock);
++	file_state->ping_info = ping_info;
++
++	AS_DPRINT("Acq regs lock");
++	mutex_lock(&device_state->registers_lock);
++	AS_DPRINT("Got regs lock, gen handle");
++	as_run_command(device_state, AS_COMMAND_GEN_HANDLE);
++	file_state->handle = as_read_register(
++		device_state->io_registers,
++		AS_REGISTER_HANDLE);
++	AS_DPRINT("Got regs lock, read handle: %u", file_state->handle);
++	mutex_unlock(&device_state->registers_lock);
++
++	if (file_state->handle == AS_INVALID_HANDLE) {
++		err = -EINVAL;
++		goto err_gen_handle_failed;
++	}
++
++	AS_DPRINT("Acq regs lock 2");
++	mutex_lock(&device_state->registers_lock);
++	AS_DPRINT("Acqd regs lock 2, write handle and ping info addr");
++	as_write_register(
++		device_state->io_registers,
++		AS_REGISTER_HANDLE,
++		file_state->handle);
++	as_write_register(
++		device_state->io_registers,
++		AS_REGISTER_PING_INFO_ADDR_LOW,
++		lower_32_bits(ping_info_phys));
++	as_write_register(
++		device_state->io_registers,
++		AS_REGISTER_PING_INFO_ADDR_HIGH,
++		upper_32_bits(ping_info_phys));
++	AS_DPRINT("Do tell ping info addr");
++	as_run_command(device_state, AS_COMMAND_TELL_PING_INFO_ADDR);
++	ping_info_phys_returned =
++		((u64)as_read_register(device_state->io_registers,
++				       AS_REGISTER_PING_INFO_ADDR_LOW)) |
++		((u64)as_read_register(device_state->io_registers,
++				       AS_REGISTER_PING_INFO_ADDR_HIGH) << 32);
++	AS_DPRINT("Read back");
++
++	if (ping_info_phys != ping_info_phys_returned) {
++		printk(KERN_ERR "%s: Invalid result for ping info phys addr: expected 0x%llx, got 0x%llx\n",
++		       __func__,
++		       ping_info_phys, ping_info_phys_returned);
++		err = -EINVAL;
++		goto err_ping_info_failed;
++	}
++
++	mutex_unlock(&device_state->registers_lock);
++
++	filp->private_data = file_state;
++	return 0;
++
++err_ping_info_failed:
++err_gen_handle_failed:
++	kfree(file_state->allocated_blocks.blocks);
++	kfree(file_state->shared_allocated_blocks.blocks);
++err_file_state_blocks_alloc_failed:
++	kfree(file_state);
++err_file_state_alloc_failed:
++	free_page((unsigned long)ping_info);
++err_ping_info_alloc_failed:
++	return err;
++}
++
++static int as_release(struct inode *inode, struct file *filp)
++{
++	struct as_file_state *file_state = filp->private_data;
++	struct as_allocated_blocks *allocated_blocks =
++		&file_state->allocated_blocks;
++	struct as_allocated_blocks *shared_allocated_blocks =
++		&file_state->shared_allocated_blocks;
++	struct as_ping_info_internal *ping_info = file_state->ping_info;
++	struct as_device_state *state = file_state->device_state;
++	int blocks_size, shared_blocks_size;
++	int i;
++
++	WARN_ON(!state);
++	WARN_ON(!allocated_blocks);
++	WARN_ON(!allocated_blocks->blocks);
++	WARN_ON(allocated_blocks->blocks_size < 0);
++	WARN_ON(!shared_allocated_blocks);
++	WARN_ON(!shared_allocated_blocks->blocks);
++	WARN_ON(shared_allocated_blocks->blocks_size < 0);
++	WARN_ON(!ping_info);
++
++	blocks_size = allocated_blocks->blocks_size;
++	shared_blocks_size = shared_allocated_blocks->blocks_size;
++
++	mutex_lock(&state->registers_lock);
++
++	as_write_register(state->io_registers, AS_REGISTER_HANDLE,
++			  file_state->handle);
++	as_run_command(state, AS_COMMAND_DESTROY_HANDLE);
++
++	for (i = 0; i < blocks_size; ++i) {
++		WARN_ON(as_ioctl_unallocate_block_locked_impl(
++				state, allocated_blocks->blocks[i].offset));
++	}
++
++	// Do not unalloc shared blocks as they are host-owned
++
++	mutex_unlock(&state->registers_lock);
++
++	kfree(allocated_blocks->blocks);
++	kfree(shared_allocated_blocks->blocks);
++	free_page((unsigned long)ping_info);
++	kfree(file_state);
++	return 0;
++}
++
++static int as_mmap_impl(struct as_device_state *state,
++			size_t size,
++			struct vm_area_struct *vma)
++{
++	unsigned long pfn = (state->address_area_phys_address >> PAGE_SHIFT) +
++		vma->vm_pgoff;
++
++	return remap_pfn_range(vma,
++			       vma->vm_start,
++			       pfn,
++			       size,
++			       vma->vm_page_prot);
++}
++
++static int as_mmap(struct file *filp, struct vm_area_struct *vma)
++{
++	struct as_file_state *file_state = filp->private_data;
++	struct as_allocated_blocks *allocated_blocks =
++		&file_state->allocated_blocks;
++	struct as_allocated_blocks *shared_allocated_blocks =
++		&file_state->shared_allocated_blocks;
++	size_t size = PAGE_ALIGN(vma->vm_end - vma->vm_start);
++	int res_check_nonshared, res_check_shared;
++
++	WARN_ON(!allocated_blocks);
++
++	res_check_nonshared =
++		as_blocks_check_if_mine(allocated_blocks,
++			vma->vm_pgoff << PAGE_SHIFT,
++			size);
++
++	res_check_shared =
++		as_blocks_check_if_mine(shared_allocated_blocks,
++			vma->vm_pgoff << PAGE_SHIFT,
++			size);
++
++	if (res_check_nonshared && res_check_shared)
++		return res_check_nonshared;
++	else
++		return as_mmap_impl(file_state->device_state, size, vma);
++}
++
++static long as_ioctl_allocate_block_impl(
++	struct as_device_state *state,
++	struct goldfish_address_space_allocate_block *request)
++{
++	long res;
++
++	if (mutex_lock_interruptible(&state->registers_lock))
++		return -ERESTARTSYS;
++
++	res = as_ioctl_allocate_block_locked_impl(state,
++						  &request->size,
++						  &request->offset);
++	if (!res) {
++		request->phys_addr =
++			state->address_area_phys_address + request->offset;
++	}
++
++	mutex_unlock(&state->registers_lock);
++	return res;
++}
++
++static void
++as_ioctl_unallocate_block_impl(struct as_device_state *state, u64 offset)
++{
++	mutex_lock(&state->registers_lock);
++	WARN_ON(as_ioctl_unallocate_block_locked_impl(state, offset));
++	mutex_unlock(&state->registers_lock);
++}
++
++static long
++as_ioctl_allocate_block(struct as_allocated_blocks *allocated_blocks,
++			struct as_device_state *state,
++			void __user *ptr)
++{
++	long res;
++	struct goldfish_address_space_allocate_block request;
++
++	if (copy_from_user(&request, ptr, sizeof(request)))
++		return -EFAULT;
++
++	res = as_ioctl_allocate_block_impl(state, &request);
++	if (!res) {
++		res = as_blocks_insert(allocated_blocks,
++				       request.offset,
++				       request.size);
++
++		if (res) {
++			as_ioctl_unallocate_block_impl(state, request.offset);
++		} else if (copy_to_user(ptr, &request, sizeof(request))) {
++			as_ioctl_unallocate_block_impl(state, request.offset);
++			res = -EFAULT;
++		}
++	}
++
++	return res;
++}
++
++static long
++as_ioctl_unallocate_block(struct as_allocated_blocks *allocated_blocks,
++			  struct as_device_state *state,
++			  void __user *ptr)
++{
++	long res;
++	u64 offset;
++
++	if (copy_from_user(&offset, ptr, sizeof(offset)))
++		return -EFAULT;
++
++	res = as_blocks_remove(allocated_blocks, offset);
++	if (!res)
++		as_ioctl_unallocate_block_impl(state, offset);
++
++	return res;
++}
++
++static long
++as_ioctl_claim_block(struct as_allocated_blocks *allocated_blocks,
++			struct as_device_state *state,
++			void __user *ptr)
++{
++	long res;
++	struct goldfish_address_space_claim_shared request;
++
++	if (copy_from_user(&request, ptr, sizeof(request)))
++		return -EFAULT;
++
++	res = as_blocks_insert(allocated_blocks,
++				   request.offset,
++				   request.size);
++
++	if (res)
++		return res;
++	else if (copy_to_user(ptr, &request, sizeof(request)))
++		return -EFAULT;
++
++	return 0;
++}
++
++static long
++as_ioctl_unclaim_block(struct as_allocated_blocks *allocated_blocks,
++			  struct as_device_state *state,
++			  void __user *ptr)
++{
++	long res;
++	u64 offset;
++
++	if (copy_from_user(&offset, ptr, sizeof(offset)))
++		return -EFAULT;
++
++	res = as_blocks_remove(allocated_blocks, offset);
++	if (res)
++		pr_err("%s: as_blocks_remove failed (%ld)\n", __func__, res);
++
++	return res;
++}
++
++static long
++as_ioctl_ping_impl(struct as_ping_info_internal *ping_info,
++		   struct as_device_state *state,
++		   u32 handle,
++		   void __user *ptr)
++{
++	struct goldfish_address_space_ping user_copy;
++
++	if (copy_from_user(&user_copy, ptr, sizeof(user_copy)))
++		return -EFAULT;
++
++	/* Underlying struct is actually bigger */
++	memcpy(ping_info, &user_copy, sizeof(user_copy));
++
++	ping_info->offset += state->address_area_phys_address;
++	ping_info->data_size = 0;
++
++	mutex_lock(&state->registers_lock);
++	as_ping_impl(state, handle);
++	mutex_unlock(&state->registers_lock);
++
++	memcpy(&user_copy, ping_info, sizeof(user_copy));
++	if (copy_to_user(ptr, &user_copy, sizeof(user_copy)))
++		return -EFAULT;
++
++	return 0;
++}
++
++static long
++as_ioctl_ping_with_data_impl(struct as_ping_info_internal *ping_info,
++		   struct as_device_state *state,
++		   u32 handle,
++		   void __user *ptr)
++{
++	struct goldfish_address_space_ping_with_data user_copy;
++
++	if (copy_from_user(&user_copy, ptr, sizeof(user_copy)))
++		return -EFAULT;
++
++	if (user_copy.data_size > PAGE_SIZE - offsetof(struct goldfish_address_space_ping_with_data, data_ptr))
++		return -EFAULT;
++
++	ping_info->offset = user_copy.offset;
++	ping_info->size = user_copy.size;
++	ping_info->metadata = user_copy.metadata;
++	ping_info->version = user_copy.version;
++	ping_info->wait_fd = user_copy.wait_fd;
++	ping_info->wait_flags = user_copy.wait_flags;
++	ping_info->direction = user_copy.direction;
++	ping_info->data_size = user_copy.data_size;
++
++	if (copy_from_user(&ping_info->data, (void*)(user_copy.data_ptr), user_copy.data_size))
++		return -EFAULT;
++
++	ping_info->offset += state->address_area_phys_address;
++
++	mutex_lock(&state->registers_lock);
++	as_ping_with_data_impl(state, handle);
++	mutex_unlock(&state->registers_lock);
++
++	/* No response in data field */
++
++	memcpy(&user_copy, ping_info, sizeof(user_copy));
++	if (copy_to_user(ptr, &user_copy, sizeof(user_copy)))
++		return -EFAULT;
++
++	return 0;
++}
++
++static long as_ioctl_ping(struct as_file_state *file_state, void __user *ptr)
++{
++	long ret;
++
++	mutex_lock(&file_state->ping_info_lock);
++	ret = as_ioctl_ping_impl(file_state->ping_info,
++				 file_state->device_state,
++				 file_state->handle,
++				 ptr);
++	mutex_unlock(&file_state->ping_info_lock);
++
++	return ret;
++}
++
++static long as_ioctl_ping_with_data(struct as_file_state *file_state, void __user *ptr)
++{
++	long ret;
++
++	mutex_lock(&file_state->ping_info_lock);
++	ret = as_ioctl_ping_with_data_impl(file_state->ping_info,
++				 file_state->device_state,
++				 file_state->handle,
++				 ptr);
++	mutex_unlock(&file_state->ping_info_lock);
++
++	return ret;
++}
++
++static long as_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
++{
++	struct as_file_state *file_state = filp->private_data;
++	long res = -ENOTTY;
++
++	switch (cmd) {
++	case GOLDFISH_ADDRESS_SPACE_IOCTL_ALLOCATE_BLOCK:
++		res = as_ioctl_allocate_block(&file_state->allocated_blocks,
++						   file_state->device_state,
++						   (void __user *)arg);
++		break;
++
++	case GOLDFISH_ADDRESS_SPACE_IOCTL_DEALLOCATE_BLOCK:
++		res = as_ioctl_unallocate_block(&file_state->allocated_blocks,
++						 file_state->device_state,
++						 (void __user *)arg);
++		break;
++
++	case GOLDFISH_ADDRESS_SPACE_IOCTL_PING:
++		res = as_ioctl_ping(file_state, (void __user *)arg);
++		break;
++
++	case GOLDFISH_ADDRESS_SPACE_IOCTL_PING_WITH_DATA:
++		res = as_ioctl_ping_with_data(file_state, (void __user *)arg);
++		break;
++
++	case GOLDFISH_ADDRESS_SPACE_IOCTL_CLAIM_SHARED:
++		res = as_ioctl_claim_block(
++			&file_state->shared_allocated_blocks,
++			file_state->device_state,
++			(void __user *)arg);
++		break;
++
++	case GOLDFISH_ADDRESS_SPACE_IOCTL_UNCLAIM_SHARED:
++		res = as_ioctl_unclaim_block(
++			&file_state->shared_allocated_blocks,
++			file_state->device_state,
++			(void __user *)arg);
++		break;
++
++	default:
++		res = -ENOTTY;
++	}
++
++	return res;
++}
++
++static const struct file_operations userspace_file_operations = {
++	.owner = THIS_MODULE,
++	.open = as_open,
++	.release = as_release,
++	.mmap = as_mmap,
++	.unlocked_ioctl = as_ioctl,
++	.compat_ioctl = as_ioctl,
++};
++
++static void __iomem __must_check *ioremap_pci_bar(struct pci_dev *dev,
++						  int bar_id)
++{
++	void __iomem *io;
++	unsigned long size = pci_resource_len(dev, bar_id);
++
++	if (!size)
++		return IOMEM_ERR_PTR(-ENXIO);
++
++	io = ioremap(pci_resource_start(dev, bar_id), size);
++	if (!io)
++		return IOMEM_ERR_PTR(-ENOMEM);
++
++	return io;
++}
++
++static void __must_check *memremap_pci_bar(struct pci_dev *dev,
++					   int bar_id,
++					   unsigned long flags)
++{
++	void *mem;
++	unsigned long size = pci_resource_len(dev, bar_id);
++
++	if (!size)
++		return ERR_PTR(-ENXIO);
++
++	mem = memremap(pci_resource_start(dev, bar_id), size, flags);
++	if (!mem)
++		return ERR_PTR(-ENOMEM);
++
++	return mem;
++}
++
++
++static void fill_miscdevice(struct miscdevice *miscdev)
++{
++	memset(miscdev, 0, sizeof(*miscdev));
++
++	miscdev->minor = MISC_DYNAMIC_MINOR;
++	miscdev->name = GOLDFISH_ADDRESS_SPACE_DEVICE_NAME;
++	miscdev->fops = &userspace_file_operations;
++}
++
++static int __must_check
++create_as_device(struct pci_dev *dev, const struct pci_device_id *id)
++{
++	int res;
++	struct as_device_state *state;
++
++	state = kzalloc(sizeof(*state), GFP_KERNEL);
++	if (!state)
++		return -ENOMEM;
++
++	res = pci_request_region(dev,
++				 AS_PCI_CONTROL_BAR_ID,
++				 "Address space control");
++	if (res) {
++		pr_err("(bn 0x%X, sn 0x%X) failed to allocate PCI resource for BAR%d",
++		       dev->bus->number,
++		       dev->devfn,
++		       AS_PCI_CONTROL_BAR_ID);
++		goto out_free_device_state;
++	}
++
++	res = pci_request_region(dev,
++				 AS_PCI_AREA_BAR_ID,
++				 "Address space area");
++	if (res) {
++		pr_err("(bn 0x%X, sn 0x%X) failed to allocate PCI resource for BAR%d",
++		       dev->bus->number,
++		       dev->devfn,
++		       AS_PCI_AREA_BAR_ID);
++		goto out_release_control_bar;
++	}
++
++	fill_miscdevice(&state->miscdevice);
++	res = misc_register(&state->miscdevice);
++	if (res)
++		goto out_release_area_bar;
++
++	state->io_registers = ioremap_pci_bar(dev,
++					      AS_PCI_CONTROL_BAR_ID);
++	if (IS_ERR(state->io_registers)) {
++		res = PTR_ERR(state->io_registers);
++		goto out_misc_deregister;
++	}
++
++	state->address_area = memremap_pci_bar(dev,
++					       AS_PCI_AREA_BAR_ID,
++					       MEMREMAP_WB);
++	if (IS_ERR(state->address_area)) {
++		res = PTR_ERR(state->address_area);
++		goto out_iounmap;
++	}
++
++	state->address_area_phys_address =
++		pci_resource_start(dev, AS_PCI_AREA_BAR_ID);
++
++	as_write_register(state->io_registers,
++			  AS_REGISTER_GUEST_PAGE_SIZE,
++			  PAGE_SIZE);
++	as_write_register(state->io_registers,
++			  AS_REGISTER_PHYS_START_LOW,
++			  lower_32_bits(state->address_area_phys_address));
++	as_write_register(state->io_registers,
++			  AS_REGISTER_PHYS_START_HIGH,
++			  upper_32_bits(state->address_area_phys_address));
++
++	state->dev = dev;
++	mutex_init(&state->registers_lock);
++
++	pci_set_drvdata(dev, state);
++	return 0;
++
++out_iounmap:
++	iounmap(state->io_registers);
++out_misc_deregister:
++	misc_deregister(&state->miscdevice);
++out_release_area_bar:
++	pci_release_region(dev, AS_PCI_AREA_BAR_ID);
++out_release_control_bar:
++	pci_release_region(dev, AS_PCI_CONTROL_BAR_ID);
++out_free_device_state:
++	kfree(state);
++
++	return res;
++}
++
++static void as_pci_destroy_device(struct as_device_state *state)
++{
++	memunmap(state->address_area);
++	iounmap(state->io_registers);
++	misc_deregister(&state->miscdevice);
++	pci_release_region(state->dev, AS_PCI_AREA_BAR_ID);
++	pci_release_region(state->dev, AS_PCI_CONTROL_BAR_ID);
++	kfree(state);
++}
++
++static int __must_check
++as_pci_probe(struct pci_dev *dev, const struct pci_device_id *id)
++{
++	int res;
++	u8 hardware_revision;
++
++	res = pci_enable_device(dev);
++	if (res)
++		return res;
++
++	res = pci_read_config_byte(dev, PCI_REVISION_ID, &hardware_revision);
++	if (res)
++		goto out_disable_pci;
++
++	switch (hardware_revision) {
++	case 1:
++		res = create_as_device(dev, id);
++		break;
++
++	default:
++		res = -ENODEV;
++		goto out_disable_pci;
++	}
++
++	return 0;
++
++out_disable_pci:
++	pci_disable_device(dev);
++
++	return res;
++}
++
++static void as_pci_remove(struct pci_dev *dev)
++{
++	struct as_device_state *state = pci_get_drvdata(dev);
++
++	as_pci_destroy_device(state);
++	pci_disable_device(dev);
++}
++
++static const struct pci_device_id as_pci_tbl[] = {
++	{ PCI_DEVICE(AS_PCI_VENDOR_ID, AS_PCI_DEVICE_ID), },
++	{ }
++};
++MODULE_DEVICE_TABLE(pci, as_pci_tbl);
++
++static struct pci_driver goldfish_address_space_driver = {
++	.name		= GOLDFISH_ADDRESS_SPACE_DEVICE_NAME,
++	.id_table	= as_pci_tbl,
++	.probe		= as_pci_probe,
++	.remove		= as_pci_remove,
++};
++
++module_pci_driver(goldfish_address_space_driver);
+diff --git a/drivers/platform/goldfish/goldfish_pipe.c b/drivers/platform/goldfish/goldfish_pipe.c
+index 7737d56191d7..e05bd8da5356 100644
+--- a/drivers/platform/goldfish/goldfish_pipe.c
++++ b/drivers/platform/goldfish/goldfish_pipe.c
+@@ -4,6 +4,7 @@
+  * Copyright (C) 2013 Intel, Inc.
+  * Copyright (C) 2014 Linaro Limited
+  * Copyright (C) 2011-2016 Google, Inc.
++ * Copyright (C) 2024 Google, Inc.
+  *
+  * This software is licensed under the terms of the GNU General Public
+  * License version 2, as published by the Free Software Foundation, and
+@@ -47,39 +48,108 @@
+  * exchange is properly mapped during a transfer.
+  */
+ 
+-#include <linux/module.h>
+-#include <linux/mod_devicetable.h>
++
++#include <linux/acpi.h>
++#include <linux/bitops.h>
++#include <linux/bug.h>
+ #include <linux/interrupt.h>
++#include <linux/io.h>
+ #include <linux/kernel.h>
+-#include <linux/spinlock.h>
+ #include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/mod_devicetable.h>
++
+ #include <linux/platform_device.h>
+ #include <linux/poll.h>
++#include <linux/spinlock.h>
+ #include <linux/sched.h>
+-#include <linux/bitops.h>
+ #include <linux/slab.h>
+-#include <linux/io.h>
+-#include <linux/dma-mapping.h>
+-#include <linux/mm.h>
+-#include <linux/acpi.h>
+-#include <linux/bug.h>
+-#include "goldfish_pipe_qemu.h"
++
++static const char DEVICE_NAME[] = "goldfish_pipe_dprctd";
+ 
+ /*
+  * Update this when something changes in the driver's behavior so the host
+  * can benefit from knowing it
++ * Notes:
++ *	version 2 was an intermediate release and isn't supported anymore.
++ *	version 3 is goldfish_pipe_v2 without DMA support.
++ *	version 4 (current) is goldfish_pipe_v2 with DMA support.
++ *
++ *	goldfish_address_space replaces DMA in goldfish_pipe,
++ *	DMA is retired in goldfish_pipe.
+  */
+ enum {
+-	PIPE_DRIVER_VERSION = 2,
++	PIPE_DRIVER_VERSION = 4,
+ 	PIPE_CURRENT_DEVICE_VERSION = 2
+ };
+ 
+ enum {
+ 	MAX_BUFFERS_PER_COMMAND = 336,
+ 	MAX_SIGNALLED_PIPES = 64,
+-	INITIAL_PIPES_CAPACITY = 64
++	INITIAL_PIPES_CAPACITY = 64,
++};
++
++/* List of bitflags returned in status of CMD_POLL command */
++enum PipePollFlags {
++	PIPE_POLL_IN	= 1 << 0,
++	PIPE_POLL_OUT	= 1 << 1,
++	PIPE_POLL_HUP	= 1 << 2
++};
++
++/* Possible status values used to signal errors */
++enum PipeErrors {
++	PIPE_ERROR_INVAL	= -1,
++	PIPE_ERROR_AGAIN	= -2,
++	PIPE_ERROR_NOMEM	= -3,
++	PIPE_ERROR_IO		= -4
+ };
+ 
++/* Bit-flags used to signal events from the emulator */
++enum PipeWakeFlags {
++	/* emulator closed pipe */
++	PIPE_WAKE_CLOSED		= 1 << 0,
++	/* pipe can now be read from */
++	PIPE_WAKE_READ			= 1 << 1,
++	/* pipe can now be written to */
++	PIPE_WAKE_WRITE			= 1 << 2,
++};
++
++/* Bit flags for the 'flags' field */
++enum PipeFlagsBits {
++	BIT_CLOSED_ON_HOST = 0,  /* pipe closed by host */
++	BIT_WAKE_ON_WRITE  = 1,  /* want to be woken on writes */
++	BIT_WAKE_ON_READ   = 2,  /* want to be woken on reads */
++};
++
++enum PipeV2Regs {
++	PIPE_V2_REG_CMD = 0,
++
++	PIPE_V2_REG_SIGNAL_BUFFER_HIGH = 4,
++	PIPE_V2_REG_SIGNAL_BUFFER = 8,
++	PIPE_V2_REG_SIGNAL_BUFFER_COUNT = 12,
++
++	PIPE_V2_REG_OPEN_BUFFER_HIGH = 20,
++	PIPE_V2_REG_OPEN_BUFFER = 24,
++
++	PIPE_V2_REG_VERSION = 36,
++
++	PIPE_V2_REG_GET_SIGNALLED = 48,
++};
++
++enum PipeCmdCode {
++	/* to be used by the pipe device itself */
++	PIPE_CMD_OPEN		= 1,
++
++	PIPE_CMD_CLOSE,
++	PIPE_CMD_POLL,
++	PIPE_CMD_WRITE,
++	PIPE_CMD_WAKE_ON_WRITE,
++	PIPE_CMD_READ,
++	PIPE_CMD_WAKE_ON_READ,
++};
++
++
+ struct goldfish_pipe_dev;
+ 
+ /* A per-pipe command structure, shared with the host */
+@@ -88,19 +158,17 @@ struct goldfish_pipe_command {
+ 	s32 id;		/* pipe id, guest -> host */
+ 	s32 status;	/* command execution status, host -> guest */
+ 	s32 reserved;	/* to pad to 64-bit boundary */
+-	union {
+-		/* Parameters for PIPE_CMD_{READ,WRITE} */
+-		struct {
+-			/* number of buffers, guest -> host */
+-			u32 buffers_count;
+-			/* number of consumed bytes, host -> guest */
+-			s32 consumed_size;
+-			/* buffer pointers, guest -> host */
+-			u64 ptrs[MAX_BUFFERS_PER_COMMAND];
+-			/* buffer sizes, guest -> host */
+-			u32 sizes[MAX_BUFFERS_PER_COMMAND];
+-		} rw_params;
+-	};
++	/* Parameters for PIPE_CMD_{READ,WRITE} */
++	struct {
++		/* number of buffers, guest -> host */
++		u32 buffers_count;
++		/* number of consumed bytes, host -> guest */
++		s32 consumed_size;
++		/* buffer pointers, guest -> host */
++		u64 ptrs[MAX_BUFFERS_PER_COMMAND];
++		/* buffer sizes, guest -> host */
++		u32 sizes[MAX_BUFFERS_PER_COMMAND];
++	} rw_params;
+ };
+ 
+ /* A single signalled pipe information */
+@@ -169,9 +237,6 @@ struct goldfish_pipe {
+  * waiting to be awoken.
+  */
+ struct goldfish_pipe_dev {
+-	/* A magic number to check if this is an instance of this struct */
+-	void *magic;
+-
+ 	/*
+ 	 * Global device spinlock. Protects the following members:
+ 	 *  - pipes, pipes_capacity
+@@ -208,8 +273,6 @@ struct goldfish_pipe_dev {
+ 	struct device *pdev_dev;
+ 
+ 	/* Some device-specific data */
+-	int irq;
+-	int version;
+ 	unsigned char __iomem *base;
+ 
+ 	struct miscdevice miscdev;
+@@ -221,7 +284,7 @@ static int goldfish_pipe_cmd_locked(struct goldfish_pipe *pipe,
+ 	pipe->command_buffer->cmd = cmd;
+ 	/* failure by default */
+ 	pipe->command_buffer->status = PIPE_ERROR_INVAL;
+-	writel(pipe->id, pipe->dev->base + PIPE_REG_CMD);
++	writel(pipe->id, pipe->dev->base + PIPE_V2_REG_CMD);
+ 	return pipe->command_buffer->status;
+ }
+ 
+@@ -238,7 +301,7 @@ static int goldfish_pipe_cmd(struct goldfish_pipe *pipe, enum PipeCmdCode cmd)
+ 
+ /*
+  * This function converts an error code returned by the emulator through
+- * the PIPE_REG_STATUS i/o register into a valid negative errno value.
++ * the PIPE_V2_REG_STATUS i/o register into a valid negative errno value.
+  */
+ static int goldfish_pipe_error_convert(int status)
+ {
+@@ -254,12 +317,12 @@ static int goldfish_pipe_error_convert(int status)
+ 	}
+ }
+ 
+-static int goldfish_pin_pages(unsigned long first_page,
+-			      unsigned long last_page,
+-			      unsigned int last_page_size,
+-			      int is_write,
+-			      struct page *pages[MAX_BUFFERS_PER_COMMAND],
+-			      unsigned int *iter_last_page_size)
++static int goldfish_pin_user_pages(unsigned long first_page,
++				   unsigned long last_page,
++				   unsigned int last_page_size,
++				   int is_write,
++				   struct page *pages[MAX_BUFFERS_PER_COMMAND],
++				   unsigned int *iter_last_page_size)
+ {
+ 	int ret;
+ 	int requested_pages = ((last_page - first_page) >> PAGE_SHIFT) + 1;
+@@ -272,8 +335,7 @@ static int goldfish_pin_pages(unsigned long first_page,
+ 	}
+ 
+ 	ret = pin_user_pages_fast(first_page, requested_pages,
+-				  !is_write ? FOLL_WRITE : 0,
+-				  pages);
++				  (!is_write ? FOLL_WRITE : 0), pages);
+ 	if (ret <= 0)
+ 		return -EFAULT;
+ 	if (ret < requested_pages)
+@@ -339,9 +401,12 @@ static int transfer_max_buffers(struct goldfish_pipe *pipe,
+ 	if (mutex_lock_interruptible(&pipe->lock))
+ 		return -ERESTARTSYS;
+ 
+-	pages_count = goldfish_pin_pages(first_page, last_page,
+-					 last_page_size, is_write,
+-					 pipe->pages, &iter_last_page_size);
++	pages_count = goldfish_pin_user_pages(first_page,
++					      last_page,
++					      last_page_size,
++					      is_write,
++					      pipe->pages,
++					      &iter_last_page_size);
+ 	if (pages_count < 0) {
+ 		mutex_unlock(&pipe->lock);
+ 		return pages_count;
+@@ -358,7 +423,7 @@ static int transfer_max_buffers(struct goldfish_pipe *pipe,
+ 	*consumed_size = pipe->command_buffer->rw_params.consumed_size;
+ 
+ 	unpin_user_pages_dirty_lock(pipe->pages, pages_count,
+-				    !is_write && *consumed_size > 0);
++				    !is_write && (*consumed_size > 0));
+ 
+ 	mutex_unlock(&pipe->lock);
+ 	return 0;
+@@ -487,10 +552,10 @@ static ssize_t goldfish_pipe_write(struct file *filp,
+ 					/* is_write */ 1);
+ }
+ 
+-static __poll_t goldfish_pipe_poll(struct file *filp, poll_table *wait)
++static unsigned int goldfish_pipe_poll(struct file *filp, poll_table *wait)
+ {
+ 	struct goldfish_pipe *pipe = filp->private_data;
+-	__poll_t mask = 0;
++	unsigned int mask = 0;
+ 	int status;
+ 
+ 	poll_wait(filp, &pipe->wake_queue, wait);
+@@ -500,13 +565,13 @@ static __poll_t goldfish_pipe_poll(struct file *filp, poll_table *wait)
+ 		return -ERESTARTSYS;
+ 
+ 	if (status & PIPE_POLL_IN)
+-		mask |= EPOLLIN | EPOLLRDNORM;
++		mask |= POLLIN | POLLRDNORM;
+ 	if (status & PIPE_POLL_OUT)
+-		mask |= EPOLLOUT | EPOLLWRNORM;
++		mask |= POLLOUT | POLLWRNORM;
+ 	if (status & PIPE_POLL_HUP)
+-		mask |= EPOLLHUP;
++		mask |= POLLHUP;
+ 	if (test_bit(BIT_CLOSED_ON_HOST, &pipe->flags))
+-		mask |= EPOLLERR;
++		mask |= POLLERR;
+ 
+ 	return mask;
+ }
+@@ -599,9 +664,6 @@ static irqreturn_t goldfish_interrupt_task(int irq, void *dev_addr)
+ 	return IRQ_HANDLED;
+ }
+ 
+-static void goldfish_pipe_device_deinit(struct platform_device *pdev,
+-					struct goldfish_pipe_dev *dev);
+-
+ /*
+  * The general idea of the (threaded) interrupt handling:
+  *
+@@ -622,13 +684,10 @@ static irqreturn_t goldfish_pipe_interrupt(int irq, void *dev_id)
+ 	unsigned long flags;
+ 	struct goldfish_pipe_dev *dev = dev_id;
+ 
+-	if (dev->magic != &goldfish_pipe_device_deinit)
+-		return IRQ_NONE;
+-
+ 	/* Request the signalled pipes from the device */
+ 	spin_lock_irqsave(&dev->lock, flags);
+ 
+-	count = readl(dev->base + PIPE_REG_GET_SIGNALLED);
++	count = readl(dev->base + PIPE_V2_REG_GET_SIGNALLED);
+ 	if (count == 0) {
+ 		spin_unlock_irqrestore(&dev->lock, flags);
+ 		return IRQ_NONE;
+@@ -742,6 +801,7 @@ static int goldfish_pipe_open(struct inode *inode, struct file *file)
+ 	spin_unlock_irqrestore(&dev->lock, flags);
+ 	if (status < 0)
+ 		goto err_cmd;
++
+ 	/* All is done, save the pipe into the file's private data field */
+ 	file->private_data = pipe;
+ 	return 0;
+@@ -772,11 +832,44 @@ static int goldfish_pipe_release(struct inode *inode, struct file *filp)
+ 	spin_unlock_irqrestore(&dev->lock, flags);
+ 
+ 	filp->private_data = NULL;
++
+ 	free_page((unsigned long)pipe->command_buffer);
+ 	kfree(pipe);
++
+ 	return 0;
+ }
+ 
++/* VMA open/close are for debugging purposes only.
++ * One might think that fork() (and thus pure calls to open())
++ * will require some sort of bookkeeping or refcounting
++ * for dma contexts (incl. when to call dma_free_coherent),
++ * but |vm_private_data| field and |vma_open/close| are only
++ * for situations where the driver needs to interact with vma's
++ * directly with its own per-VMA data structure (which does
++ * need to be refcounted).
++ *
++ * Here, we just use the kernel's existing
++ * VMA processing; we don't do anything on our own.
++ * The only reason we would want to do so is if we had to do
++ * special processing for the virtual (not physical) memory
++ * already associated with DMA memory; it is much less related
++ * to the task of knowing when to alloc/dealloc DMA memory.
++ */
++static void goldfish_dma_vma_open(struct vm_area_struct *vma)
++{
++	/* Not used */
++}
++
++static void goldfish_dma_vma_close(struct vm_area_struct *vma)
++{
++	/* Not used */
++}
++
++static const struct vm_operations_struct goldfish_dma_vm_ops = {
++	.open = goldfish_dma_vma_open,
++	.close = goldfish_dma_vma_close,
++};
++
+ static const struct file_operations goldfish_pipe_fops = {
+ 	.owner = THIS_MODULE,
+ 	.read = goldfish_pipe_read,
+@@ -791,7 +884,7 @@ static void init_miscdevice(struct miscdevice *miscdev)
+ 	memset(miscdev, 0, sizeof(*miscdev));
+ 
+ 	miscdev->minor = MISC_DYNAMIC_MINOR;
+-	miscdev->name = "goldfish_pipe";
++	miscdev->name = DEVICE_NAME;
+ 	miscdev->fops = &goldfish_pipe_fops;
+ }
+ 
+@@ -803,27 +896,67 @@ static void write_pa_addr(void *addr, void __iomem *portl, void __iomem *porth)
+ 	writel(lower_32_bits(paddr), portl);
+ }
+ 
+-static int goldfish_pipe_device_init(struct platform_device *pdev,
+-				     struct goldfish_pipe_dev *dev)
++static int goldfish_pipe_probe(struct platform_device *pdev)
+ {
++	struct goldfish_pipe_dev *dev;
++	struct resource *r;
++	char __iomem *base;
++	int irq;
++	int hw_version;
+ 	int err;
+ 
+-	err = devm_request_threaded_irq(&pdev->dev, dev->irq,
++	r = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!r) {
++		dev_err(&pdev->dev, "can't allocate i/o page\n");
++		return -EINVAL;
++	}
++	base = devm_ioremap(&pdev->dev, r->start, resource_size(r));
++	if (!base) {
++		dev_err(&pdev->dev, "ioremap failed\n");
++		return -EINVAL;
++	}
++
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++
++	/*
++	 * Exchange the versions with the host device
++	 *
++	 * Note: v1 driver used to not report its version, so we write it before
++	 *  reading device version back: this allows the host implementation to
++	 *  detect the old driver (if there was no version write before read).
++	 */
++	writel(PIPE_DRIVER_VERSION, base + PIPE_V2_REG_VERSION);
++	hw_version = readl(base + PIPE_V2_REG_VERSION);
++	if (hw_version != PIPE_CURRENT_DEVICE_VERSION) {
++		dev_err(&pdev->dev, "unexpected HW version (%d)\n", hw_version);
++		return -EINVAL;
++	}
++
++	dev = devm_kzalloc(&pdev->dev, sizeof(*dev), GFP_KERNEL);
++	if (!dev)
++		return -ENOMEM;
++
++	spin_lock_init(&dev->lock);
++
++	err = devm_request_threaded_irq(&pdev->dev, irq,
+ 					goldfish_pipe_interrupt,
+ 					goldfish_interrupt_task,
+-					IRQF_SHARED, "goldfish_pipe", dev);
++					IRQF_SHARED, DEVICE_NAME, dev);
+ 	if (err) {
+-		dev_err(&pdev->dev, "unable to allocate IRQ for v2\n");
++		dev_err(&pdev->dev, "unable to allocate IRQ\n");
+ 		return err;
+ 	}
+ 
+ 	init_miscdevice(&dev->miscdev);
+ 	err = misc_register(&dev->miscdev);
+ 	if (err) {
+-		dev_err(&pdev->dev, "unable to register v2 device\n");
++		dev_err(&pdev->dev, "unable to register device\n");
+ 		return err;
+ 	}
+ 
++	dev->base = base;
+ 	dev->pdev_dev = &pdev->dev;
+ 	dev->first_signalled_pipe = NULL;
+ 	dev->pipes_capacity = INITIAL_PIPES_CAPACITY;
+@@ -851,75 +984,28 @@ static int goldfish_pipe_device_init(struct platform_device *pdev,
+ 
+ 	/* Send the buffer addresses to the host */
+ 	write_pa_addr(&dev->buffers->signalled_pipe_buffers,
+-		      dev->base + PIPE_REG_SIGNAL_BUFFER,
+-		      dev->base + PIPE_REG_SIGNAL_BUFFER_HIGH);
++		      dev->base + PIPE_V2_REG_SIGNAL_BUFFER,
++		      dev->base + PIPE_V2_REG_SIGNAL_BUFFER_HIGH);
+ 
+ 	writel(MAX_SIGNALLED_PIPES,
+-	       dev->base + PIPE_REG_SIGNAL_BUFFER_COUNT);
++	       dev->base + PIPE_V2_REG_SIGNAL_BUFFER_COUNT);
+ 
+ 	write_pa_addr(&dev->buffers->open_command_params,
+-		      dev->base + PIPE_REG_OPEN_BUFFER,
+-		      dev->base + PIPE_REG_OPEN_BUFFER_HIGH);
++		      dev->base + PIPE_V2_REG_OPEN_BUFFER,
++		      dev->base + PIPE_V2_REG_OPEN_BUFFER_HIGH);
+ 
+ 	platform_set_drvdata(pdev, dev);
+ 	return 0;
+ }
+ 
+-static void goldfish_pipe_device_deinit(struct platform_device *pdev,
+-					struct goldfish_pipe_dev *dev)
++static int goldfish_pipe_remove(struct platform_device *pdev)
+ {
++	struct goldfish_pipe_dev *dev = platform_get_drvdata(pdev);
++
+ 	misc_deregister(&dev->miscdev);
+ 	kfree(dev->pipes);
+ 	free_page((unsigned long)dev->buffers);
+-}
+-
+-static int goldfish_pipe_probe(struct platform_device *pdev)
+-{
+-	struct resource *r;
+-	struct goldfish_pipe_dev *dev;
+-
+-	dev = devm_kzalloc(&pdev->dev, sizeof(*dev), GFP_KERNEL);
+-	if (!dev)
+-		return -ENOMEM;
+-
+-	dev->magic = &goldfish_pipe_device_deinit;
+-	spin_lock_init(&dev->lock);
+-
+-	r = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+-	if (!r || resource_size(r) < PAGE_SIZE) {
+-		dev_err(&pdev->dev, "can't allocate i/o page\n");
+-		return -EINVAL;
+-	}
+-	dev->base = devm_ioremap(&pdev->dev, r->start, PAGE_SIZE);
+-	if (!dev->base) {
+-		dev_err(&pdev->dev, "ioremap failed\n");
+-		return -EINVAL;
+-	}
+-
+-	dev->irq = platform_get_irq(pdev, 0);
+-	if (dev->irq < 0)
+-		return dev->irq;
+-
+-	/*
+-	 * Exchange the versions with the host device
+-	 *
+-	 * Note: v1 driver used to not report its version, so we write it before
+-	 *  reading device version back: this allows the host implementation to
+-	 *  detect the old driver (if there was no version write before read).
+-	 */
+-	writel(PIPE_DRIVER_VERSION, dev->base + PIPE_REG_VERSION);
+-	dev->version = readl(dev->base + PIPE_REG_VERSION);
+-	if (WARN_ON(dev->version < PIPE_CURRENT_DEVICE_VERSION))
+-		return -EINVAL;
+-
+-	return goldfish_pipe_device_init(pdev, dev);
+-}
+-
+-static int goldfish_pipe_remove(struct platform_device *pdev)
+-{
+-	struct goldfish_pipe_dev *dev = platform_get_drvdata(pdev);
+ 
+-	goldfish_pipe_device_deinit(pdev, dev);
+ 	return 0;
+ }
+ 
+diff --git a/drivers/platform/goldfish/goldfish_sync.c b/drivers/platform/goldfish/goldfish_sync.c
+new file mode 100644
+index 000000000000..7bb2081a1594
+--- /dev/null
++++ b/drivers/platform/goldfish/goldfish_sync.c
+@@ -0,0 +1,862 @@
++// SPDX-License-Identifier: GPL-2.0+
++
++/* The Goldfish sync driver is designed to provide a interface
++ * between the underlying host's sync device and the kernel's
++ * fence sync framework.
++ *
++ * The purpose of the device/driver is to enable lightweight creation and
++ * signaling of timelines and fences in order to synchronize the guest with
++ * host-side graphics events.
++ *
++ * Each time the interrupt trips, the driver may perform a sync operation.
++ */
++
++
++#include <linux/acpi.h>
++#include <linux/dma-fence.h>
++#include <linux/fdtable.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/io.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/kernel.h>
++#include <linux/kref.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/sync_file.h>
++#include <linux/syscalls.h>
++#include <linux/types.h>
++#include <linux/uaccess.h>
++#include <linux/fdtable.h>
++
++#include <goldfish/goldfish_sync.h>
++
++struct sync_pt {
++	struct dma_fence base;	/* must be the first field in this struct */
++	struct list_head active_list;	/* see active_list_head below */
++};
++
++struct goldfish_sync_state;
++
++struct goldfish_sync_timeline {
++	struct goldfish_sync_state *sync_state;
++
++	/* This object is owned by userspace from open() calls and also each
++	 * sync_pt refers to it.
++	 */
++	struct kref		kref;
++	char			name[32];	/* for debugging */
++
++	u64			context;
++	unsigned int		seqno;
++	/* list of active (unsignaled/errored) sync_pts */
++	struct list_head	active_list_head;
++	spinlock_t		lock;	/* protects the fields above */
++};
++
++/* The above definitions (command codes, register layout, ioctl definitions)
++ * need to be in sync with the following files:
++ *
++ * Host-side (emulator):
++ * external/qemu/android/emulation/goldfish_sync.h
++ * external/qemu-android/hw/misc/goldfish_sync.c
++ *
++ * Guest-side (system image):
++ * device/generic/goldfish-opengl/system/egl/goldfish_sync.h
++ * device/generic/goldfish/ueventd.ranchu.rc
++ * platform/build/target/board/generic/sepolicy/file_contexts
++ */
++struct goldfish_sync_hostcmd {
++	/* sorted for alignment */
++	u64 handle;
++	u64 hostcmd_handle;
++	u32 cmd;
++	u32 time_arg;
++};
++
++struct goldfish_sync_guestcmd {
++	u64 host_command; /* u64 for alignment */
++	u64 glsync_handle;
++	u64 thread_handle;
++	u64 guest_timeline_handle;
++};
++
++/* The host operations are: */
++enum cmd_id {
++	/* Ready signal - used to mark when irq should lower */
++	CMD_SYNC_READY			= 0,
++
++	/* Create a new timeline. writes timeline handle */
++	CMD_CREATE_SYNC_TIMELINE	= 1,
++
++	/* Create a fence object. reads timeline handle and time argument.
++	 * Writes fence fd to the SYNC_REG_HANDLE register.
++	 */
++	CMD_CREATE_SYNC_FENCE		= 2,
++
++	/* Increments timeline. reads timeline handle and time argument */
++	CMD_SYNC_TIMELINE_INC		= 3,
++
++	/* Destroys a timeline. reads timeline handle */
++	CMD_DESTROY_SYNC_TIMELINE	= 4,
++
++	/* Starts a wait on the host with the given glsync object and
++	 * sync thread handle.
++	 */
++	CMD_TRIGGER_HOST_WAIT		= 5,
++};
++
++/* The host register layout is: */
++enum sync_reg_id {
++	/* host->guest batch commands */
++	SYNC_REG_BATCH_COMMAND			= 0x00,
++
++	/* guest->host batch commands */
++	SYNC_REG_BATCH_GUESTCOMMAND		= 0x04,
++
++	/* communicate physical address of host->guest batch commands */
++	SYNC_REG_BATCH_COMMAND_ADDR		= 0x08,
++	SYNC_REG_BATCH_COMMAND_ADDR_HIGH	= 0x0C, /* 64-bit part */
++
++	/* communicate physical address of guest->host commands */
++	SYNC_REG_BATCH_GUESTCOMMAND_ADDR	= 0x10,
++	SYNC_REG_BATCH_GUESTCOMMAND_ADDR_HIGH	= 0x14, /* 64-bit part */
++
++	/* signals that the device has been probed */
++	SYNC_REG_INIT				= 0x18,
++};
++
++#if defined(__i686__)
++// This kernel target uses a smaller stack frame size (1024)
++#define GOLDFISH_SYNC_MAX_CMDS 32
++#else
++#define GOLDFISH_SYNC_MAX_CMDS 64
++#endif
++
++/* The driver state: */
++struct goldfish_sync_state {
++	struct miscdevice miscdev;
++
++	char __iomem *reg_base;
++	int irq;
++
++	/* Used to generate unique names, see goldfish_sync_timeline::name. */
++	u64 id_counter;
++
++	/* |mutex_lock| protects all concurrent access
++	 * to timelines for both kernel and user space.
++	 */
++	struct mutex mutex_lock;
++
++	/* Buffer holding commands issued from host. */
++	struct goldfish_sync_hostcmd to_do[GOLDFISH_SYNC_MAX_CMDS];
++	u32 to_do_end;
++	/* Protects to_do and to_do_end */
++	spinlock_t to_do_lock;
++
++	/* Buffers for the reading or writing
++	 * of individual commands. The host can directly write
++	 * to |batch_hostcmd| (and then this driver immediately
++	 * copies contents to |to_do|). This driver either replies
++	 * through |batch_hostcmd| or simply issues a
++	 * guest->host command through |batch_guestcmd|.
++	 */
++	struct goldfish_sync_hostcmd batch_hostcmd;
++	struct goldfish_sync_guestcmd batch_guestcmd;
++
++	/* Used to give this struct itself to a work queue
++	 * function for executing actual sync commands.
++	 */
++	struct work_struct work_item;
++};
++
++static struct goldfish_sync_timeline
++*goldfish_dma_fence_parent(struct dma_fence *fence)
++{
++	return container_of(fence->lock, struct goldfish_sync_timeline, lock);
++}
++
++static struct sync_pt *goldfish_sync_fence_to_sync_pt(struct dma_fence *fence)
++{
++	return container_of(fence, struct sync_pt, base);
++}
++
++/* sync_state->mutex_lock must be locked. */
++struct goldfish_sync_timeline __must_check
++*goldfish_sync_timeline_create(struct goldfish_sync_state *sync_state)
++{
++	struct goldfish_sync_timeline *tl;
++
++	tl = kzalloc(sizeof(*tl), GFP_KERNEL);
++	if (!tl)
++		return NULL;
++
++	tl->sync_state = sync_state;
++	kref_init(&tl->kref);
++	snprintf(tl->name, sizeof(tl->name),
++		 "%s:%llu", GOLDFISH_SYNC_DEVICE_NAME,
++		 ++sync_state->id_counter);
++	tl->context = dma_fence_context_alloc(1);
++	tl->seqno = 0;
++	INIT_LIST_HEAD(&tl->active_list_head);
++	spin_lock_init(&tl->lock);
++
++	return tl;
++}
++
++static void goldfish_sync_timeline_free(struct kref *kref)
++{
++	struct goldfish_sync_timeline *tl =
++		container_of(kref, struct goldfish_sync_timeline, kref);
++
++	kfree(tl);
++}
++
++static void goldfish_sync_timeline_get(struct goldfish_sync_timeline *tl)
++{
++	kref_get(&tl->kref);
++}
++
++void goldfish_sync_timeline_put(struct goldfish_sync_timeline *tl)
++{
++	kref_put(&tl->kref, goldfish_sync_timeline_free);
++}
++
++void goldfish_sync_timeline_signal(struct goldfish_sync_timeline *tl,
++				   unsigned int inc)
++{
++	unsigned long flags;
++	struct sync_pt *pt, *next;
++
++	spin_lock_irqsave(&tl->lock, flags);
++	tl->seqno += inc;
++
++	list_for_each_entry_safe(pt, next, &tl->active_list_head, active_list) {
++		/* dma_fence_is_signaled_locked has side effects */
++		if (dma_fence_is_signaled_locked(&pt->base))
++			list_del_init(&pt->active_list);
++	}
++	spin_unlock_irqrestore(&tl->lock, flags);
++}
++
++static const struct dma_fence_ops goldfish_sync_timeline_fence_ops;
++
++static struct sync_pt __must_check
++*goldfish_sync_pt_create(struct goldfish_sync_timeline *tl,
++			 unsigned int value)
++{
++	struct sync_pt *pt = kzalloc(sizeof(*pt), GFP_KERNEL);
++
++	if (!pt)
++		return NULL;
++
++	dma_fence_init(&pt->base,
++		       &goldfish_sync_timeline_fence_ops,
++		       &tl->lock,
++		       tl->context,
++		       value);
++	INIT_LIST_HEAD(&pt->active_list);
++	goldfish_sync_timeline_get(tl);	/* pt refers to tl */
++
++	return pt;
++}
++
++static void goldfish_sync_pt_destroy(struct sync_pt *pt)
++{
++	struct goldfish_sync_timeline *tl =
++		goldfish_dma_fence_parent(&pt->base);
++	unsigned long flags;
++
++	spin_lock_irqsave(&tl->lock, flags);
++	if (!list_empty(&pt->active_list))
++		list_del(&pt->active_list);
++	spin_unlock_irqrestore(&tl->lock, flags);
++
++	goldfish_sync_timeline_put(tl);	/* unref pt from tl */
++	dma_fence_free(&pt->base);
++}
++
++static const char
++*goldfish_sync_timeline_fence_get_driver_name(struct dma_fence *fence)
++{
++	return "sw_sync";
++}
++
++static const char
++*goldfish_sync_timeline_fence_get_timeline_name(struct dma_fence *fence)
++{
++	struct goldfish_sync_timeline *tl = goldfish_dma_fence_parent(fence);
++
++	return tl->name;
++}
++
++static void goldfish_sync_timeline_fence_release(struct dma_fence *fence)
++{
++	goldfish_sync_pt_destroy(goldfish_sync_fence_to_sync_pt(fence));
++}
++
++static bool goldfish_sync_timeline_fence_signaled(struct dma_fence *fence)
++{
++	struct goldfish_sync_timeline *tl = goldfish_dma_fence_parent(fence);
++
++	return tl->seqno >= fence->seqno;
++}
++
++static bool
++goldfish_sync_timeline_fence_enable_signaling(struct dma_fence *fence)
++{
++	struct sync_pt *pt;
++	struct goldfish_sync_timeline *tl;
++
++	if (goldfish_sync_timeline_fence_signaled(fence))
++		return false;
++
++	pt = goldfish_sync_fence_to_sync_pt(fence);
++	tl = goldfish_dma_fence_parent(fence);
++	list_add_tail(&pt->active_list, &tl->active_list_head);
++	return true;
++}
++
++static void goldfish_sync_timeline_fence_value_str(struct dma_fence *fence,
++						   char *str, int size)
++{
++	snprintf(str, size, "%llu", fence->seqno);
++}
++
++static void goldfish_sync_timeline_fence_timeline_value_str(
++				struct dma_fence *fence,
++				char *str, int size)
++{
++	struct goldfish_sync_timeline *tl = goldfish_dma_fence_parent(fence);
++
++	snprintf(str, size, "%d", tl->seqno);
++}
++
++static const struct dma_fence_ops goldfish_sync_timeline_fence_ops = {
++	.get_driver_name = goldfish_sync_timeline_fence_get_driver_name,
++	.get_timeline_name = goldfish_sync_timeline_fence_get_timeline_name,
++	.enable_signaling = goldfish_sync_timeline_fence_enable_signaling,
++	.signaled = goldfish_sync_timeline_fence_signaled,
++	.wait = dma_fence_default_wait,
++	.release = goldfish_sync_timeline_fence_release,
++	.fence_value_str = goldfish_sync_timeline_fence_value_str,
++	.timeline_value_str = goldfish_sync_timeline_fence_timeline_value_str,
++};
++
++struct fence_data {
++	struct sync_pt *pt;
++	struct sync_file *sync_file_obj;
++	int fd;
++};
++
++static int __must_check
++goldfish_sync_fence_create(struct goldfish_sync_timeline *tl, u32 val,
++			   struct fence_data *fence)
++{
++	struct sync_pt *pt;
++	struct sync_file *sync_file_obj = NULL;
++	int fd;
++
++	pt = goldfish_sync_pt_create(tl, val);
++	if (!pt)
++		return -1;
++
++	fd = get_unused_fd_flags(O_CLOEXEC);
++	if (fd < 0)
++		goto err_cleanup_pt;
++
++	sync_file_obj = sync_file_create(&pt->base);
++	if (!sync_file_obj)
++		goto err_cleanup_fd_pt;
++
++	fd_install(fd, sync_file_obj->file);
++
++	dma_fence_put(&pt->base);	/* sync_file_obj now owns the fence */
++
++	fence->pt = pt;
++	fence->sync_file_obj = sync_file_obj;
++	fence->fd = fd;
++
++	return 0;
++
++err_cleanup_fd_pt:
++	put_unused_fd(fd);
++err_cleanup_pt:
++	goldfish_sync_pt_destroy(pt);
++
++	return -1;
++}
++
++static void goldfish_sync_fence_destroy(const struct fence_data *fence)
++{
++	fput(fence->sync_file_obj->file);
++	goldfish_sync_pt_destroy(fence->pt);
++}
++
++static inline void
++goldfish_sync_cmd_queue(struct goldfish_sync_state *sync_state,
++			u32 cmd,
++			u64 handle,
++			u32 time_arg,
++			u64 hostcmd_handle)
++{
++	struct goldfish_sync_hostcmd *to_add;
++
++	WARN_ON(sync_state->to_do_end == GOLDFISH_SYNC_MAX_CMDS);
++
++	to_add = &sync_state->to_do[sync_state->to_do_end];
++
++	to_add->cmd = cmd;
++	to_add->handle = handle;
++	to_add->time_arg = time_arg;
++	to_add->hostcmd_handle = hostcmd_handle;
++
++	++sync_state->to_do_end;
++}
++
++static inline void
++goldfish_sync_hostcmd_reply(struct goldfish_sync_state *sync_state,
++			    u32 cmd,
++			    u64 handle,
++			    u32 time_arg,
++			    u64 hostcmd_handle)
++{
++	unsigned long irq_flags;
++	struct goldfish_sync_hostcmd *batch_hostcmd =
++		&sync_state->batch_hostcmd;
++
++	spin_lock_irqsave(&sync_state->to_do_lock, irq_flags);
++
++	batch_hostcmd->cmd = cmd;
++	batch_hostcmd->handle = handle;
++	batch_hostcmd->time_arg = time_arg;
++	batch_hostcmd->hostcmd_handle = hostcmd_handle;
++	writel(0, sync_state->reg_base + SYNC_REG_BATCH_COMMAND);
++
++	spin_unlock_irqrestore(&sync_state->to_do_lock, irq_flags);
++}
++
++static inline void
++goldfish_sync_send_guestcmd(struct goldfish_sync_state *sync_state,
++			    u32 cmd,
++			    u64 glsync_handle,
++			    u64 thread_handle,
++			    u64 timeline_handle)
++{
++	unsigned long irq_flags;
++	struct goldfish_sync_guestcmd *batch_guestcmd =
++		&sync_state->batch_guestcmd;
++
++	spin_lock_irqsave(&sync_state->to_do_lock, irq_flags);
++
++	batch_guestcmd->host_command = cmd;
++	batch_guestcmd->glsync_handle = glsync_handle;
++	batch_guestcmd->thread_handle = thread_handle;
++	batch_guestcmd->guest_timeline_handle = timeline_handle;
++	writel(0, sync_state->reg_base + SYNC_REG_BATCH_GUESTCOMMAND);
++
++	spin_unlock_irqrestore(&sync_state->to_do_lock, irq_flags);
++}
++
++/* |goldfish_sync_interrupt| handles IRQ raises from the virtual device.
++ * In the context of OpenGL, this interrupt will fire whenever we need
++ * to signal a fence fd in the guest, with the command
++ * |CMD_SYNC_TIMELINE_INC|.
++ * However, because this function will be called in an interrupt context,
++ * it is necessary to do the actual work of signaling off of interrupt context.
++ * The shared work queue is used for this purpose. At the end when
++ * all pending commands are intercepted by the interrupt handler,
++ * we call |schedule_work|, which will later run the actual
++ * desired sync command in |goldfish_sync_work_item_fn|.
++ */
++static irqreturn_t
++goldfish_sync_interrupt_impl(struct goldfish_sync_state *sync_state)
++{
++	struct goldfish_sync_hostcmd *batch_hostcmd =
++			&sync_state->batch_hostcmd;
++
++	spin_lock(&sync_state->to_do_lock);
++	for (;;) {
++		u32 nextcmd;
++		u32 command_r;
++		u64 handle_rw;
++		u32 time_r;
++		u64 hostcmd_handle_rw;
++
++		readl(sync_state->reg_base + SYNC_REG_BATCH_COMMAND);
++		nextcmd = batch_hostcmd->cmd;
++
++		if (nextcmd == 0)
++			break;
++
++		command_r = nextcmd;
++		handle_rw = batch_hostcmd->handle;
++		time_r = batch_hostcmd->time_arg;
++		hostcmd_handle_rw = batch_hostcmd->hostcmd_handle;
++
++		goldfish_sync_cmd_queue(sync_state,
++					command_r,
++					handle_rw,
++					time_r,
++					hostcmd_handle_rw);
++	}
++	spin_unlock(&sync_state->to_do_lock);
++
++	schedule_work(&sync_state->work_item);
++	return IRQ_HANDLED;
++}
++
++static const struct file_operations goldfish_sync_fops;
++
++static irqreturn_t goldfish_sync_interrupt(int irq, void *dev_id)
++{
++	struct goldfish_sync_state *sync_state = dev_id;
++
++	return (sync_state->miscdev.fops == &goldfish_sync_fops) ?
++		goldfish_sync_interrupt_impl(sync_state) : IRQ_NONE;
++}
++
++/* We expect that commands will come in at a slow enough rate
++ * so that incoming items will not be more than
++ * GOLDFISH_SYNC_MAX_CMDS.
++ *
++ * This is because the way the sync device is used,
++ * it's only for managing buffer data transfers per frame,
++ * with a sequential dependency between putting things in
++ * to_do and taking them out. Once a set of commands is
++ * queued up in to_do, the user of the device waits for
++ * them to be processed before queuing additional commands,
++ * which limits the rate at which commands come in
++ * to the rate at which we take them out here.
++ *
++ * We also don't expect more than MAX_CMDS to be issued
++ * at once; there is a correspondence between
++ * which buffers need swapping to the (display / buffer queue)
++ * to particular commands, and we don't expect there to be
++ * enough display or buffer queues in operation at once
++ * to overrun GOLDFISH_SYNC_MAX_CMDS.
++ */
++static u32 __must_check
++goldfish_sync_grab_commands(struct goldfish_sync_state *sync_state,
++			    struct goldfish_sync_hostcmd *dst)
++{
++	u32 to_do_end;
++	u32 i;
++	unsigned long irq_flags;
++
++	spin_lock_irqsave(&sync_state->to_do_lock, irq_flags);
++
++	to_do_end = sync_state->to_do_end;
++	for (i = 0; i < to_do_end; i++)
++		dst[i] = sync_state->to_do[i];
++	sync_state->to_do_end = 0;
++
++	spin_unlock_irqrestore(&sync_state->to_do_lock, irq_flags);
++
++	return to_do_end;
++}
++
++void goldfish_sync_run_hostcmd(struct goldfish_sync_state *sync_state,
++			       struct goldfish_sync_hostcmd *todo)
++{
++	struct goldfish_sync_timeline *tl =
++		(struct goldfish_sync_timeline *)(uintptr_t)todo->handle;
++	struct fence_data fence;
++
++	switch (todo->cmd) {
++	case CMD_SYNC_READY:
++		break;
++
++	case CMD_CREATE_SYNC_TIMELINE:
++		tl = goldfish_sync_timeline_create(sync_state);
++		WARN_ON(!tl);
++		goldfish_sync_hostcmd_reply(sync_state,
++					    CMD_CREATE_SYNC_TIMELINE,
++					    (uintptr_t)tl,
++					    0,
++					    todo->hostcmd_handle);
++		break;
++
++	case CMD_CREATE_SYNC_FENCE:
++		WARN_ON(!tl);
++		if (goldfish_sync_fence_create(tl, todo->time_arg, &fence)) {
++			fence.fd = -1;
++		}
++		goldfish_sync_hostcmd_reply(sync_state,
++					    CMD_CREATE_SYNC_FENCE,
++					    fence.fd,
++					    0,
++					    todo->hostcmd_handle);
++		break;
++
++	case CMD_SYNC_TIMELINE_INC:
++		WARN_ON(!tl);
++		goldfish_sync_timeline_signal(tl, todo->time_arg);
++		break;
++
++	case CMD_DESTROY_SYNC_TIMELINE:
++		WARN_ON(!tl);
++		goldfish_sync_timeline_put(tl);
++		break;
++	}
++}
++
++/* |goldfish_sync_work_item_fn| does the actual work of servicing
++ * host->guest sync commands. This function is triggered whenever
++ * the IRQ for the goldfish sync device is raised. Once it starts
++ * running, it grabs the contents of the buffer containing the
++ * commands it needs to execute (there may be multiple, because
++ * our IRQ is active high and not edge triggered), and then
++ * runs all of them one after the other.
++ */
++static void goldfish_sync_work_item_fn(struct work_struct *input)
++{
++	struct goldfish_sync_state *sync_state =
++		container_of(input, struct goldfish_sync_state, work_item);
++
++	struct goldfish_sync_hostcmd to_run[GOLDFISH_SYNC_MAX_CMDS];
++	u32 to_do_end;
++	u32 i;
++
++	mutex_lock(&sync_state->mutex_lock);
++
++	to_do_end = goldfish_sync_grab_commands(sync_state, to_run);
++
++	for (i = 0; i < to_do_end; i++)
++		goldfish_sync_run_hostcmd(sync_state, &to_run[i]);
++
++	mutex_unlock(&sync_state->mutex_lock);
++}
++
++static int goldfish_sync_open(struct inode *inode, struct file *filp)
++{
++	struct goldfish_sync_state *sync_state =
++		container_of(filp->private_data,
++			     struct goldfish_sync_state,
++			     miscdev);
++
++	if (mutex_lock_interruptible(&sync_state->mutex_lock))
++		return -ERESTARTSYS;
++
++	filp->private_data = goldfish_sync_timeline_create(sync_state);
++	mutex_unlock(&sync_state->mutex_lock);
++
++	return filp->private_data ? 0 : -ENOMEM;
++}
++
++static int goldfish_sync_release(struct inode *inode, struct file *filp)
++{
++	struct goldfish_sync_timeline *tl = filp->private_data;
++
++	goldfish_sync_timeline_put(tl);
++	return 0;
++}
++
++/* |goldfish_sync_ioctl| is the guest-facing interface of goldfish sync
++ * and is used in conjunction with eglCreateSyncKHR to queue up the
++ * actual work of waiting for the EGL sync command to complete,
++ * possibly returning a fence fd to the guest.
++ */
++static long
++goldfish_sync_ioctl_locked(struct goldfish_sync_timeline *tl,
++			   unsigned int cmd,
++			   unsigned long arg)
++{
++	struct goldfish_sync_ioctl_info ioctl_data;
++	struct fence_data fence;
++
++	switch (cmd) {
++	case GOLDFISH_SYNC_IOC_QUEUE_WORK:
++		if (copy_from_user(&ioctl_data,
++				   (void __user *)arg,
++				   sizeof(ioctl_data)))
++			return -EFAULT;
++
++		if (!ioctl_data.host_syncthread_handle_in)
++			return -EFAULT;
++
++		if (goldfish_sync_fence_create(tl, tl->seqno + 1, &fence))
++			return -EAGAIN;
++
++		ioctl_data.fence_fd_out = fence.fd;
++		if (copy_to_user((void __user *)arg,
++				 &ioctl_data,
++				 sizeof(ioctl_data))) {
++			goldfish_sync_fence_destroy(&fence);
++			return -EFAULT;
++		}
++
++		/* We are now about to trigger a host-side wait;
++		 * accumulate on |pending_waits|.
++		 */
++		goldfish_sync_send_guestcmd(tl->sync_state,
++				CMD_TRIGGER_HOST_WAIT,
++				ioctl_data.host_glsync_handle_in,
++				ioctl_data.host_syncthread_handle_in,
++				(u64)(uintptr_t)tl);
++		return 0;
++
++	default:
++		return -ENOTTY;
++	}
++}
++
++static long goldfish_sync_ioctl(struct file *filp,
++				unsigned int cmd,
++				unsigned long arg)
++{
++	struct goldfish_sync_timeline *tl = filp->private_data;
++	struct goldfish_sync_state *x = tl->sync_state;
++	long res;
++
++	if (mutex_lock_interruptible(&x->mutex_lock))
++		return -ERESTARTSYS;
++
++	res = goldfish_sync_ioctl_locked(tl, cmd, arg);
++	mutex_unlock(&x->mutex_lock);
++
++	return res;
++}
++
++static bool setup_verify_batch_cmd_addr(char *reg_base,
++					void *batch_addr,
++					u32 addr_offset,
++					u32 addr_offset_high)
++{
++	u64 batch_addr_phys;
++	u64 batch_addr_phys_test_lo;
++	u64 batch_addr_phys_test_hi;
++
++	batch_addr_phys = virt_to_phys(batch_addr);
++	writel(lower_32_bits(batch_addr_phys), reg_base + addr_offset);
++	writel(upper_32_bits(batch_addr_phys), reg_base + addr_offset_high);
++
++	batch_addr_phys_test_lo = readl(reg_base + addr_offset);
++	batch_addr_phys_test_hi = readl(reg_base + addr_offset_high);
++
++	batch_addr_phys = batch_addr_phys_test_lo |
++		(batch_addr_phys_test_hi << 32);
++
++	return virt_to_phys(batch_addr) == batch_addr_phys;
++}
++
++static const struct file_operations goldfish_sync_fops = {
++	.owner = THIS_MODULE,
++	.open = goldfish_sync_open,
++	.release = goldfish_sync_release,
++	.unlocked_ioctl = goldfish_sync_ioctl,
++	.compat_ioctl = goldfish_sync_ioctl,
++};
++
++static void fill_miscdevice(struct miscdevice *misc)
++{
++	misc->name = GOLDFISH_SYNC_DEVICE_NAME;
++	misc->minor = MISC_DYNAMIC_MINOR;
++	misc->fops = &goldfish_sync_fops;
++}
++
++static int goldfish_sync_probe(struct platform_device *pdev)
++{
++	struct goldfish_sync_state *sync_state;
++	struct resource *ioresource;
++	int result;
++
++	sync_state = devm_kzalloc(&pdev->dev, sizeof(*sync_state), GFP_KERNEL);
++	if (!sync_state)
++		return -ENOMEM;
++
++	spin_lock_init(&sync_state->to_do_lock);
++	mutex_init(&sync_state->mutex_lock);
++	INIT_WORK(&sync_state->work_item, goldfish_sync_work_item_fn);
++
++	ioresource = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!ioresource)
++		return -ENODEV;
++
++	sync_state->reg_base =
++		devm_ioremap(&pdev->dev, ioresource->start,
++			     resource_size(ioresource));
++	if (!sync_state->reg_base)
++		return -ENOMEM;
++
++	result = platform_get_irq(pdev, 0);
++	if (result < 0)
++		return -ENODEV;
++
++	sync_state->irq = result;
++
++	result = devm_request_irq(&pdev->dev,
++				  sync_state->irq,
++				  goldfish_sync_interrupt,
++				  IRQF_SHARED,
++				  pdev->name,
++				  sync_state);
++	if (result)
++		return -ENODEV;
++
++	if (!setup_verify_batch_cmd_addr(sync_state->reg_base,
++				&sync_state->batch_hostcmd,
++				SYNC_REG_BATCH_COMMAND_ADDR,
++				SYNC_REG_BATCH_COMMAND_ADDR_HIGH))
++		return -ENODEV;
++
++	if (!setup_verify_batch_cmd_addr(sync_state->reg_base,
++				&sync_state->batch_guestcmd,
++				SYNC_REG_BATCH_GUESTCOMMAND_ADDR,
++				SYNC_REG_BATCH_GUESTCOMMAND_ADDR_HIGH))
++		return -ENODEV;
++
++	fill_miscdevice(&sync_state->miscdev);
++	result = misc_register(&sync_state->miscdev);
++	if (result)
++		return -ENODEV;
++
++	writel(0, sync_state->reg_base + SYNC_REG_INIT);
++
++	platform_set_drvdata(pdev, sync_state);
++
++	return 0;
++}
++
++static int goldfish_sync_remove(struct platform_device *pdev)
++{
++	struct goldfish_sync_state *sync_state = platform_get_drvdata(pdev);
++
++	misc_deregister(&sync_state->miscdev);
++	return 0;
++}
++
++static const struct of_device_id goldfish_sync_of_match[] = {
++	{ .compatible = "google,goldfish-sync", },
++	{},
++};
++MODULE_DEVICE_TABLE(of, goldfish_sync_of_match);
++
++static const struct acpi_device_id goldfish_sync_acpi_match[] = {
++	{ "GFSH0006", 0 },
++	{ },
++};
++MODULE_DEVICE_TABLE(acpi, goldfish_sync_acpi_match);
++
++static struct platform_driver goldfish_sync = {
++	.probe = goldfish_sync_probe,
++	.remove = goldfish_sync_remove,
++	.driver = {
++		.name = GOLDFISH_SYNC_DEVICE_NAME,
++		.of_match_table = goldfish_sync_of_match,
++		.acpi_match_table = ACPI_PTR(goldfish_sync_acpi_match),
++	}
++};
++module_platform_driver(goldfish_sync);
++
++MODULE_AUTHOR("Google, Inc.");
++MODULE_DESCRIPTION("Android QEMU Sync Driver");
++MODULE_LICENSE("GPL");
++MODULE_VERSION("2.0");
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index 22cdf84e6a31..c2a0e4e9c34b 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -749,6 +749,18 @@ struct kmap_ctrl {
+ #endif
+ };
+ 
++struct sched_ext_entity {
++	u64			dsq_vtime;
++	u64			slice;
++	u16			dsq_slot;
++	s16			selected_cpu;
++	s16			queued_cpu;
++	u16			magic;
++	u32			weight;
++	u32			flags;
++	struct list_head	node;
++};
++
+ struct task_struct {
+ #ifdef CONFIG_THREAD_INFO_IN_TASK
+ 	/*
+@@ -1519,7 +1531,7 @@ struct task_struct {
+ 	int				mce_count;
+ #endif
+ 	ANDROID_VENDOR_DATA_ARRAY(1, 64);
+-	ANDROID_OEM_DATA_ARRAY(1, 6);
++	_ANDROID_KABI_REPLACE(ANDROID_OEM_DATA_ARRAY(1, 6), struct sched_ext_entity scx);
+ 
+ #ifdef CONFIG_KRETPROBES
+ 	struct llist_head               kretprobe_instances;
+diff --git a/include/linux/sched/ext.h b/include/linux/sched/ext.h
+new file mode 100644
+index 000000000000..95d7d9c6af3f
+--- /dev/null
++++ b/include/linux/sched/ext.h
+@@ -0,0 +1,216 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_SCHED_EXT_H
++#define _LINUX_SCHED_EXT_H
++
++#include <linux/types.h>
++#include <linux/cpumask.h>
++#include <linux/sched.h>
++
++enum scx_public_consts {
++	SCX_OPS_NAME_LEN	= 128,
++	SCX_SLICE_DFL		= 20 * 1000000ULL,
++	SCX_SLICE_BYPASS	= 5 * 1000000ULL,
++	SCX_SLICE_INF		= ~0ULL,
++};
++
++enum scx_consts {
++	SCX_DSP_DFL_MAX_BATCH	= 32,
++	SCX_DSP_MAX_LOOPS	= 32,
++	SCX_WATCHDOG_MAX_TIMEOUT = 30 * HZ,
++	SCX_RESCUE_DISABLE	= ~0U,
++	SCX_EXIT_BT_LEN		= 64,
++	SCX_EXIT_MSG_LEN	= 1024,
++	SCX_EXIT_DUMP_DFL_LEN	= 32768,
++	SCX_CPUPERF_ONE		= 1024,
++};
++
++enum scx_dsq_id_flags {
++	SCX_DSQ_FLAG_BUILTIN	= (1ULL << 63),
++	SCX_DSQ_FLAG_LOCAL_ON	= (1ULL << 62),
++	SCX_DSQ_INVALID		= SCX_DSQ_FLAG_BUILTIN | 0,
++	SCX_DSQ_GLOBAL		= SCX_DSQ_FLAG_BUILTIN | 1,
++	SCX_DSQ_LOCAL		= SCX_DSQ_FLAG_BUILTIN | 2,
++	SCX_DSQ_BYPASS		= SCX_DSQ_FLAG_BUILTIN | 3,
++	SCX_DSQ_REJECT		= SCX_DSQ_FLAG_BUILTIN | 4,
++	SCX_DSQ_RESCUE		= SCX_DSQ_FLAG_BUILTIN | 5,
++	SCX_DSQ_LOCAL_ON	= SCX_DSQ_FLAG_BUILTIN | SCX_DSQ_FLAG_LOCAL_ON,
++	SCX_DSQ_LOCAL_CPU_MASK	= 0xffffffffULL,
++};
++
++enum scx_ent_flags {
++	SCX_TASK_QUEUED		= 1 << 0,
++	SCX_TASK_IN_CUSTODY	= 1 << 1,
++	SCX_TASK_RESET_RUNNABLE_AT = 1 << 2,
++	SCX_TASK_DEQD_FOR_SLEEP	= 1 << 3,
++	SCX_TASK_SUB_INIT	= 1 << 4,
++	SCX_TASK_IMMED		= 1 << 5,
++	SCX_TASK_PROTECTED	= 1 << 6,
++	SCX_TASK_STATE_SHIFT	= 8,
++	SCX_TASK_STATE_BITS	= 3,
++	SCX_TASK_STATE_MASK	= ((1 << SCX_TASK_STATE_BITS) - 1) << SCX_TASK_STATE_SHIFT,
++	SCX_TASK_NONE		= 0 << SCX_TASK_STATE_SHIFT,
++	SCX_TASK_INIT_BEGIN	= 1 << SCX_TASK_STATE_SHIFT,
++	SCX_TASK_INIT		= 2 << SCX_TASK_STATE_SHIFT,
++	SCX_TASK_READY		= 3 << SCX_TASK_STATE_SHIFT,
++	SCX_TASK_ENABLED	= 4 << SCX_TASK_STATE_SHIFT,
++	SCX_TASK_DEAD		= 5 << SCX_TASK_STATE_SHIFT,
++	SCX_TASK_CURSOR		= 1U << 31,
++};
++
++enum scx_ent_dsq_flags {
++	SCX_TASK_DSQ_ON_PRIQ	= 1 << 0,
++};
++
++enum scx_rq_flags {
++	SCX_RQ_ONLINE		= 1 << 0,
++	SCX_RQ_CAN_STOP_TICK	= 1 << 1,
++	SCX_RQ_CLK_VALID	= 1 << 2,
++	SCX_RQ_IN_WAKEUP	= 1 << 3,
++	SCX_RQ_IN_DISPATCH	= 1 << 4,
++};
++
++enum scx_kick_flags {
++	SCX_KICK_IDLE		= 1ULL << 0,
++	SCX_KICK_PREEMPT	= 1ULL << 1,
++	SCX_KICK_WAIT		= 1ULL << 2,
++	SCX_KICK_PREEMPT_LAZY	= 1ULL << 3,
++	SCX_KICK_ALL_FLAGS	= SCX_KICK_IDLE | SCX_KICK_PREEMPT | SCX_KICK_WAIT | SCX_KICK_PREEMPT_LAZY,
++};
++
++enum scx_enq_flags {
++	SCX_ENQ_WAKEUP		= 1ULL,
++	SCX_ENQ_HEAD		= 16ULL,
++	SCX_ENQ_CPU_SELECTED	= 1024ULL,
++	SCX_ENQ_PREEMPT		= 1ULL << 32,
++	SCX_ENQ_IMMED		= 1ULL << 33,
++	SCX_ENQ_RESCUE		= 1ULL << 34,
++	SCX_ENQ_PREEMPT_LAZY	= 1ULL << 35,
++	SCX_ENQ_BLOCKED		= 1ULL << 36,
++	SCX_ENQ_REENQ		= 1ULL << 40,
++	SCX_ENQ_LAST		= 1ULL << 41,
++	SCX_ENQ_CLEAR_OPSS	= 1ULL << 56,
++	SCX_ENQ_DSQ_PRIQ	= 1ULL << 57,
++};
++
++enum scx_deq_flags {
++	SCX_DEQ_SLEEP		= 1ULL,
++	SCX_DEQ_CORE_SCHED_EXEC	= 1ULL << 32,
++	SCX_DEQ_SCHED_CHANGE	= 1ULL << 33,
++};
++
++enum scx_exit_kind {
++	SCX_EXIT_NONE		= 0,
++	SCX_EXIT_DONE		= 1,
++	SCX_EXIT_UNREG		= 64,
++	SCX_EXIT_UNREG_BPF	= 65,
++	SCX_EXIT_UNREG_KERN	= 66,
++	SCX_EXIT_SYSRQ		= 67,
++	SCX_EXIT_ERROR		= 1024,
++	SCX_EXIT_ERROR_BPF	= 1025,
++	SCX_EXIT_ERROR_STALL	= 1026,
++};
++
++struct scx_exit_info {
++	enum scx_exit_kind	kind;
++	s32			exit_cpu;
++	s64			exit_code;
++	u64			flags;
++	const char		*reason;
++	unsigned long		*bt;
++	u32			bt_len;
++	char			*msg;
++	char			*dump;
++};
++
++struct scx_init_task_args {
++	bool			fork;
++};
++
++struct scx_exit_task_args {
++	bool			cancelled;
++};
++
++enum scx_cpu_preempt_reason {
++	SCX_CPU_PREEMPT_RT,
++	SCX_CPU_PREEMPT_DL,
++	SCX_CPU_PREEMPT_STOP,
++	SCX_CPU_PREEMPT_UNKNOWN,
++};
++
++struct scx_cpu_acquire_args {};
++
++struct scx_cpu_release_args {
++	enum scx_cpu_preempt_reason reason;
++	struct task_struct	*task;
++};
++
++struct scx_dump_ctx {
++	enum scx_exit_kind	kind;
++	s64			exit_code;
++	const char		*reason;
++	u64			at_ns;
++	u64			at_jiffies;
++};
++
++struct scx_bpf_dsq_insert_vtime_args {
++	u64			dsq_id;
++	u64			slice;
++	u64			vtime;
++	u64			enq_flags;
++};
++
++struct sched_ext_ops {
++	s32 (*select_cpu)(struct task_struct *p, s32 prev_cpu, u64 wake_flags);
++	void (*enqueue)(struct task_struct *p, u64 enq_flags);
++	void (*dequeue)(struct task_struct *p, u64 deq_flags);
++	void (*dispatch)(s32 cpu, struct task_struct *prev);
++	void (*tick)(struct task_struct *p);
++	void (*runnable)(struct task_struct *p, u64 enq_flags);
++	void (*running)(struct task_struct *p);
++	void (*stopping)(struct task_struct *p, bool runnable);
++	void (*quiescent)(struct task_struct *p, u64 deq_flags);
++	bool (*yield)(struct task_struct *from, struct task_struct *to);
++	bool (*core_sched_before)(struct task_struct *a, struct task_struct *b);
++	void (*set_weight)(struct task_struct *p, u32 weight);
++	void (*set_cpumask)(struct task_struct *p, const struct cpumask *cpumask);
++	void (*update_idle)(s32 cpu, bool idle);
++	s32 (*init_task)(struct task_struct *p, struct scx_init_task_args *args);
++	void (*exit_task)(struct task_struct *p, struct scx_exit_task_args *args);
++	void (*enable)(struct task_struct *p);
++	void (*disable)(struct task_struct *p);
++	void (*dump)(struct scx_dump_ctx *ctx);
++	void (*dump_cpu)(struct scx_dump_ctx *ctx, s32 cpu, bool idle);
++	void (*dump_task)(struct scx_dump_ctx *ctx, struct task_struct *p);
++	void (*cpu_online)(s32 cpu);
++	void (*cpu_offline)(s32 cpu);
++	s32 (*init)(void);
++	void (*exit)(struct scx_exit_info *info);
++
++	u32 dispatch_max_batch;
++	u64 flags;
++	u32 timeout_ms;
++	u32 exit_dump_len;
++	u64 hotplug_seq;
++	char name[SCX_OPS_NAME_LEN];
++	void *priv;
++	void (*cpu_acquire)(s32 cpu, struct scx_cpu_acquire_args *args);
++	void (*cpu_release)(s32 cpu, struct scx_cpu_release_args *args);
++};
++
++struct rq;
++struct sched_entity;
++
++bool scx_enabled(void);
++void scx_task_fork(struct task_struct *p);
++void scx_task_picked_fallback(struct task_struct *p);
++int scx_select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags);
++void scx_enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags);
++void scx_dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags);
++void scx_put_prev_task_fair(struct rq *rq, struct task_struct *prev);
++void scx_replace_next_task_fair(struct rq *rq, struct task_struct **p_out,
++				struct sched_entity **se_out, bool *repick_out,
++				struct task_struct *prev);
++void scx_task_tick_fair(struct rq *rq, struct task_struct *curr, int queued);
++void scx_notify_pick_idle(int cpu);
++
++#endif /* _LINUX_SCHED_EXT_H */
+diff --git a/include/uapi/goldfish/goldfish_address_space.h b/include/uapi/goldfish/goldfish_address_space.h
+new file mode 100644
+index 000000000000..4a08fec7eca5
+--- /dev/null
++++ b/include/uapi/goldfish/goldfish_address_space.h
+@@ -0,0 +1,68 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef UAPI_GOLDFISH_ADDRESS_SPACE_H
++#define UAPI_GOLDFISH_ADDRESS_SPACE_H
++
++#include <linux/types.h>
++
++#define GOLDFISH_ADDRESS_SPACE_DEVICE_NAME	"goldfish_address_space"
++
++struct goldfish_address_space_allocate_block {
++	__u64 size;
++	__u64 offset;
++	__u64 phys_addr;
++};
++
++struct goldfish_address_space_ping {
++	__u64 offset;
++	__u64 size;
++	__u64 metadata;
++	__u32 version;
++	__u32 wait_fd;
++	__u32 wait_flags;
++	__u32 direction;
++};
++
++struct goldfish_address_space_ping_with_data {
++	__u64 offset;
++	__u64 size;
++	__u64 metadata;
++	__u32 version;
++	__u32 wait_fd;
++	__u32 wait_flags;
++	__u32 direction;
++	__u64 data_size;
++	__u64 data_ptr;
++};
++
++struct goldfish_address_space_claim_shared {
++	__u64 offset;
++	__u64 size;
++};
++
++#define GOLDFISH_ADDRESS_SPACE_IOCTL_MAGIC	'G'
++
++#define GOLDFISH_ADDRESS_SPACE_IOCTL_OP(OP, T)	\
++	_IOWR(GOLDFISH_ADDRESS_SPACE_IOCTL_MAGIC, OP, T)
++
++#define GOLDFISH_ADDRESS_SPACE_IOCTL_ALLOCATE_BLOCK \
++	GOLDFISH_ADDRESS_SPACE_IOCTL_OP(10, \
++		struct goldfish_address_space_allocate_block)
++
++#define GOLDFISH_ADDRESS_SPACE_IOCTL_DEALLOCATE_BLOCK \
++	GOLDFISH_ADDRESS_SPACE_IOCTL_OP(11, __u64)
++
++#define GOLDFISH_ADDRESS_SPACE_IOCTL_PING \
++	GOLDFISH_ADDRESS_SPACE_IOCTL_OP(12, \
++		struct goldfish_address_space_ping)
++
++#define GOLDFISH_ADDRESS_SPACE_IOCTL_CLAIM_SHARED \
++	GOLDFISH_ADDRESS_SPACE_IOCTL_OP(13, \
++		struct goldfish_address_space_claim_shared)
++
++#define GOLDFISH_ADDRESS_SPACE_IOCTL_UNCLAIM_SHARED \
++	GOLDFISH_ADDRESS_SPACE_IOCTL_OP(14,  __u64)
++
++#define GOLDFISH_ADDRESS_SPACE_IOCTL_PING_WITH_DATA \
++	GOLDFISH_ADDRESS_SPACE_IOCTL_OP(15,  struct goldfish_address_space_ping_with_data)
++
++#endif /* UAPI_GOLDFISH_ADDRESS_SPACE_H */
+diff --git a/include/uapi/goldfish/goldfish_sync.h b/include/uapi/goldfish/goldfish_sync.h
+new file mode 100644
+index 000000000000..3eb8a125ad9c
+--- /dev/null
++++ b/include/uapi/goldfish/goldfish_sync.h
+@@ -0,0 +1,28 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++
++#ifndef UAPI_GOLDFISH_SYNC_H
++#define UAPI_GOLDFISH_SYNC_H
++
++#include <linux/types.h>
++
++#define GOLDFISH_SYNC_DEVICE_NAME "goldfish_sync"
++
++struct goldfish_sync_ioctl_info {
++	__u64 host_glsync_handle_in;
++	__u64 host_syncthread_handle_in;
++	__s32 fence_fd_out;
++};
++
++/* There is an ioctl associated with goldfish sync driver.
++ * Make it conflict with ioctls that are not likely to be used
++ * in the emulator.
++ *
++ * '@'	00-0F	linux/radeonfb.h		conflict!
++ * '@'	00-0F	drivers/video/aty/aty128fb.c	conflict!
++ */
++#define GOLDFISH_SYNC_IOC_MAGIC	'@'
++
++#define GOLDFISH_SYNC_IOC_QUEUE_WORK	\
++	_IOWR(GOLDFISH_SYNC_IOC_MAGIC, 0, struct goldfish_sync_ioctl_info)
++
++#endif /* UAPI_GOLDFISH_SYNC_H */
+diff --git a/kernel/Kconfig.preempt b/kernel/Kconfig.preempt
+index c2f1fd95a821..9dd2534b2112 100644
+--- a/kernel/Kconfig.preempt
++++ b/kernel/Kconfig.preempt
+@@ -134,3 +134,32 @@ config SCHED_CORE
+ 	  be no measurable impact on performance.
+ 
+ 
++
++config SCHED_CLASS_EXT
++	bool "Extensible Scheduling Class (sched_ext)"
++	depends on BPF_SYSCALL && BPF_JIT && DEBUG_INFO_BTF
++	select VIRTIO_PCI if X86_64
++	select VIRTIO_BLK if X86_64
++	select VIRTIO_CONSOLE if X86_64
++	select VIRTIO_BALLOON if X86_64
++	select VIRTIO_INPUT if X86_64
++	select FAILOVER if X86_64
++	select NET_FAILOVER if X86_64
++	select VIRTIO_NET if X86_64
++	select VIRTIO_DMA_SHARED_BUFFER if X86_64
++	select VIRTIO_VSOCKETS if X86_64
++	select DRM_VIRTIO_GPU if X86_64
++	select HW_RANDOM_VIRTIO if X86_64
++	select SND_VIRTIO if X86_64
++	select GOLDFISH if X86_64
++	select GOLDFISH_PIPE if X86_64
++	select BATTERY_GOLDFISH if X86_64
++	select USB_DUMMY_HCD if X86_64
++	select USBIP_CORE if X86_64
++	select USBIP_VHCI_HCD if X86_64
++	select CPUFREQ_DUMMY if X86_64
++	default y
++	help
++	  This option enables the BPF extensible scheduler class (sched_ext),
++	  allowing scheduling policies to be implemented as BPF struct_ops
++	  programs.
+diff --git a/kernel/bpf/bpf_struct_ops_types.h b/kernel/bpf/bpf_struct_ops_types.h
+index 5678a9ddf817..6db90e0b71dd 100644
+--- a/kernel/bpf/bpf_struct_ops_types.h
++++ b/kernel/bpf/bpf_struct_ops_types.h
+@@ -2,6 +2,8 @@
+ /* internal file - do not include directly */
+ 
+ #ifdef CONFIG_BPF_JIT
++#include <linux/sched/ext.h>
++BPF_STRUCT_OPS_TYPE(sched_ext_ops)
+ #ifdef CONFIG_NET
+ BPF_STRUCT_OPS_TYPE(bpf_dummy_ops)
+ #endif
+diff --git a/kernel/sched/Makefile b/kernel/sched/Makefile
+index ff1738cecd4c..7877c2905039 100644
+--- a/kernel/sched/Makefile
++++ b/kernel/sched/Makefile
+@@ -33,3 +33,5 @@ obj-y += fair.o
+ obj-y += build_policy.o
+ obj-y += build_utility.o
+ obj-$(CONFIG_ANDROID_VENDOR_HOOKS) += vendor_hooks.o
++
++obj-$(CONFIG_SCHED_CLASS_EXT) += ext.o
+diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
+new file mode 100644
+index 000000000000..c4bf31b973e8
+--- /dev/null
++++ b/kernel/sched/ext.c
+@@ -0,0 +1,1483 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * KMI-clean sched_ext (BPF extensible scheduler) implementation for Linux 6.1 GKI
++ *
++ * Preserves exact sizeof(struct task_struct), sizeof(struct rq), and Module.symvers
++ * KMI ABI hashes by storing per-task state in task_struct::android_oem_data1[0..5]
++ * and per-CPU dispatch queues in per-CPU storage.
++ */
++
++#include <linux/sched/cputime.h>
++#include "sched.h"
++#include <linux/sched/ext.h>
++#include <linux/bpf.h>
++#include <linux/bpf_verifier.h>
++#include <linux/btf.h>
++#include <linux/btf_ids.h>
++#include <linux/filter.h>
++#include <linux/kobject.h>
++#include <linux/sysfs.h>
++#include <linux/cpumask.h>
++#include <linux/percpu.h>
++#include <linux/spinlock.h>
++#include <linux/rcupdate.h>
++
++#define SCX_OEM_MAGIC		0x5c70U
++#define SCX_MAX_USER_DSQS	16
++
++#define SCX_TF_QUEUED		(1U << 0)
++#define SCX_TF_DIRECT_LOCAL	(1U << 1)
++#define SCX_TF_INITED		(1U << 2)
++
++/*
++ * Mapped onto task_struct::android_oem_data1[0..5] (48 bytes).
++ * Notice android_oem_data1[0] is dsq_vtime and android_oem_data1[1] is slice.
++ */
++struct scx_task_oem {
++	u64			dsq_vtime;	/* [0] */
++	u64			slice;		/* [1] */
++	u16			dsq_slot;	/* [2] 0=none, 1=local, 2..17=user_dsqs[0..15] */
++	s16			selected_cpu;	/* [2] target cpu from select_cpu */
++	s16			queued_cpu;	/* [2] cpu whose scx_cpu_rq holds @node */
++	u16			magic;		/* [2] SCX_OEM_MAGIC */
++	u32			weight;		/* [3] */
++	u32			flags;		/* [3] SCX_TF_* */
++	struct list_head	node;		/* [4..5] */
++};
++
++struct scx_cpu_rq {
++	raw_spinlock_t		lock;
++	struct list_head	local_dsq;
++	struct list_head	user_dsqs[SCX_MAX_USER_DSQS];
++	u32			nr_queued;
++	u32			cpuperf_target;
++};
++
++static DEFINE_PER_CPU(struct scx_cpu_rq, scx_cpu_rqs);
++static DEFINE_PER_CPU(int, scx_in_select_cpu);
++static DEFINE_PER_CPU(int, scx_dispatch_cpu);
++
++static cpumask_t scx_idle_cpumask_storage;
++static DEFINE_MUTEX(scx_ops_mutex);
++static DEFINE_RAW_SPINLOCK(scx_dsq_id_lock);
++static u64 scx_user_dsq_ids[SCX_MAX_USER_DSQS];
++static bool scx_user_dsq_used[SCX_MAX_USER_DSQS];
++
++static DEFINE_STATIC_KEY_FALSE(scx_ops_enabled_key);
++static struct sched_ext_ops scx_active_ops;
++static struct scx_exit_info scx_active_exit_info;
++static char scx_exit_reason_buf[64] = "unregistered";
++static char scx_exit_msg_buf[256];
++static char scx_exit_dump_buf[256];
++static atomic64_t scx_enable_seq = ATOMIC64_INIT(0);
++static atomic64_t scx_hotplug_seq_cnt = ATOMIC64_INIT(0);
++
++/* Ensure BTF types for all scx enums and structs are emitted into vmlinux BTF */
++struct __scx_btf_type_holder {
++	enum scx_public_consts			e1;
++	enum scx_consts				e2;
++	enum scx_dsq_id_flags			e3;
++	enum scx_ent_flags			e4;
++	enum scx_ent_dsq_flags			e5;
++	enum scx_rq_flags			e6;
++	enum scx_kick_flags			e7;
++	enum scx_enq_flags			e8;
++	enum scx_deq_flags			e9;
++	enum scx_exit_kind			e10;
++	enum scx_cpu_preempt_reason		e11;
++	struct scx_exit_info			s1;
++	struct scx_init_task_args		s2;
++	struct scx_exit_task_args		s3;
++	struct scx_dump_ctx			s4;
++	struct scx_bpf_dsq_insert_vtime_args	s5;
++};
++
++static __always_inline u16 scx_task_magic(const struct task_struct *p)
++{
++	unsigned long v = (unsigned long)p;
++	u16 h = (u16)((v >> 6) ^ (v >> 22) ^ (v >> 38) ^ SCX_OEM_MAGIC);
++
++	return h ? h : 1;
++}
++
++static __always_inline struct scx_task_oem *scx_task_data(struct task_struct *p)
++{
++	struct scx_task_oem *oem;
++	u16 magic = scx_task_magic(p);
++
++	BUILD_BUG_ON(sizeof(struct scx_task_oem) > sizeof(p->android_oem_data1));
++	oem = (struct scx_task_oem *)&p->android_oem_data1[0];
++	if (unlikely(oem->magic != magic)) {
++		oem->dsq_vtime = 0;
++		oem->slice = SCX_SLICE_DFL;
++		oem->dsq_slot = 0;
++		oem->selected_cpu = -1;
++		oem->queued_cpu = -1;
++		oem->weight = p->prio < 120 ? 200 : 100;
++		oem->flags = 0;
++		INIT_LIST_HEAD(&oem->node);
++		smp_wmb();
++		oem->magic = magic;
++	}
++	return oem;
++}
++
++void scx_task_fork(struct task_struct *p)
++{
++	struct scx_task_oem *oem = (struct scx_task_oem *)&p->android_oem_data1[0];
++
++	oem->dsq_vtime = 0;
++	oem->slice = SCX_SLICE_DFL;
++	oem->dsq_slot = 0;
++	oem->selected_cpu = -1;
++	oem->queued_cpu = -1;
++	oem->weight = p->prio < 120 ? 200 : 100;
++	oem->flags = 0;
++	INIT_LIST_HEAD(&oem->node);
++	smp_wmb();
++	oem->magic = scx_task_magic(p);
++}
++
++bool scx_enabled(void)
++{
++	return static_branch_unlikely(&scx_ops_enabled_key);
++}
++
++static int scx_find_user_dsq_slot(u64 dsq_id)
++{
++	int i;
++
++	for (i = 0; i < SCX_MAX_USER_DSQS; i++) {
++		if (READ_ONCE(scx_user_dsq_used[i]) &&
++		    READ_ONCE(scx_user_dsq_ids[i]) == dsq_id)
++			return i;
++	}
++	return -ENOENT;
++}
++
++static void scx_task_unlink(struct task_struct *p)
++{
++	struct scx_task_oem *oem = scx_task_data(p);
++	int qcpu = READ_ONCE(oem->queued_cpu);
++	struct scx_cpu_rq *crq;
++	unsigned long flags;
++
++	if (!(READ_ONCE(oem->flags) & SCX_TF_QUEUED) ||
++	    qcpu < 0 || qcpu >= nr_cpu_ids) {
++		oem->dsq_slot = 0;
++		oem->queued_cpu = -1;
++		oem->flags &= ~SCX_TF_QUEUED;
++		INIT_LIST_HEAD(&oem->node);
++		return;
++	}
++
++	crq = &per_cpu(scx_cpu_rqs, qcpu);
++	raw_spin_lock_irqsave(&crq->lock, flags);
++	if ((oem->flags & SCX_TF_QUEUED) && oem->queued_cpu == qcpu &&
++	    oem->node.next && oem->node.prev && !list_empty(&oem->node)) {
++		list_del_init(&oem->node);
++		if (crq->nr_queued > 0)
++			crq->nr_queued--;
++	} else {
++		INIT_LIST_HEAD(&oem->node);
++	}
++	oem->dsq_slot = 0;
++	oem->queued_cpu = -1;
++	oem->flags &= ~SCX_TF_QUEUED;
++	raw_spin_unlock_irqrestore(&crq->lock, flags);
++}
++
++void scx_task_picked_fallback(struct task_struct *p)
++{
++	if (p && scx_enabled())
++		scx_task_unlink(p);
++}
++
++static void scx_task_insert_on_cpu(struct task_struct *p, int cpu, u16 slot,
++				   u64 slice, u64 vtime, bool use_vtime,
++				   u64 enq_flags)
++{
++	struct scx_task_oem *oem = scx_task_data(p);
++	struct scx_cpu_rq *crq;
++	struct list_head *head;
++	unsigned long flags;
++
++	if (cpu < 0 || cpu >= nr_cpu_ids)
++		cpu = task_cpu(p);
++
++	scx_task_unlink(p);
++
++	if (slice > 0)
++		oem->slice = slice;
++	else if (oem->slice == 0)
++		oem->slice = SCX_SLICE_DFL;
++
++	if (use_vtime)
++		oem->dsq_vtime = vtime;
++
++	crq = &per_cpu(scx_cpu_rqs, cpu);
++	raw_spin_lock_irqsave(&crq->lock, flags);
++	INIT_LIST_HEAD(&oem->node);
++
++	if (slot <= 1 || slot > SCX_MAX_USER_DSQS + 1) {
++		head = &crq->local_dsq;
++		slot = 1;
++		if (enq_flags & (SCX_ENQ_HEAD | SCX_ENQ_PREEMPT))
++			list_add(&oem->node, head);
++		else
++			list_add_tail(&oem->node, head);
++	} else {
++		struct scx_task_oem *pos;
++		bool inserted = false;
++
++		head = &crq->user_dsqs[slot - 2];
++		if (use_vtime) {
++			list_for_each_entry(pos, head, node) {
++				if ((s64)(vtime - pos->dsq_vtime) < 0) {
++					list_add_tail(&oem->node, &pos->node);
++					inserted = true;
++					break;
++				}
++			}
++		}
++		if (!inserted) {
++			if (enq_flags & SCX_ENQ_HEAD)
++				list_add(&oem->node, head);
++			else
++				list_add_tail(&oem->node, head);
++		}
++	}
++
++	oem->dsq_slot = slot;
++	oem->queued_cpu = cpu;
++	oem->flags |= SCX_TF_QUEUED;
++	crq->nr_queued++;
++	raw_spin_unlock_irqrestore(&crq->lock, flags);
++}
++
++/* ==========================================================================
++ * BPF Verifier & kfuncs for sched_ext
++ * ========================================================================== */
++
++__diag_push();
++__diag_ignore_all("-Wmissing-prototypes",
++		  "Global kfuncs whose prototypes are emitted into vmlinux BTF");
++
++__used noinline s32 scx_bpf_create_dsq(u64 dsq_id, s32 node)
++{
++	unsigned long flags;
++	int i, free_slot = -1;
++
++	if (dsq_id & SCX_DSQ_FLAG_BUILTIN)
++		return -EINVAL;
++
++	raw_spin_lock_irqsave(&scx_dsq_id_lock, flags);
++	for (i = 0; i < SCX_MAX_USER_DSQS; i++) {
++		if (scx_user_dsq_used[i] && scx_user_dsq_ids[i] == dsq_id) {
++			raw_spin_unlock_irqrestore(&scx_dsq_id_lock, flags);
++			return 0;
++		}
++		if (!scx_user_dsq_used[i] && free_slot < 0)
++			free_slot = i;
++	}
++	if (free_slot >= 0) {
++		scx_user_dsq_ids[free_slot] = dsq_id;
++		scx_user_dsq_used[free_slot] = true;
++	}
++	raw_spin_unlock_irqrestore(&scx_dsq_id_lock, flags);
++
++	return free_slot >= 0 ? 0 : -ENOSPC;
++}
++
++__used noinline void scx_bpf_destroy_dsq(u64 dsq_id)
++{
++	unsigned long flags;
++	int i;
++
++	raw_spin_lock_irqsave(&scx_dsq_id_lock, flags);
++	for (i = 0; i < SCX_MAX_USER_DSQS; i++) {
++		if (scx_user_dsq_used[i] && scx_user_dsq_ids[i] == dsq_id) {
++			scx_user_dsq_used[i] = false;
++			scx_user_dsq_ids[i] = 0;
++		}
++	}
++	raw_spin_unlock_irqrestore(&scx_dsq_id_lock, flags);
++}
++
++static bool __scx_do_insert(struct task_struct *p, u64 dsq_id, u64 slice,
++			    u64 vtime, bool use_vtime, u64 enq_flags)
++{
++	struct scx_task_oem *oem;
++	int cpu, slot = 1;
++
++	if (!p)
++		return false;
++
++	oem = scx_task_data(p);
++	if (this_cpu_read(scx_in_select_cpu)) {
++		oem->slice = slice ? slice : SCX_SLICE_DFL;
++		if (use_vtime)
++			oem->dsq_vtime = vtime;
++		oem->flags |= SCX_TF_DIRECT_LOCAL;
++		if ((dsq_id & SCX_DSQ_LOCAL_ON) == SCX_DSQ_LOCAL_ON) {
++			s32 tcpu = (s32)(dsq_id & SCX_DSQ_LOCAL_CPU_MASK);
++			if (tcpu >= 0 && tcpu < nr_cpu_ids)
++				oem->selected_cpu = tcpu;
++		}
++		return true;
++	}
++
++	cpu = task_cpu(p);
++	if ((dsq_id & SCX_DSQ_FLAG_BUILTIN) == 0) {
++		int idx = scx_find_user_dsq_slot(dsq_id);
++		if (idx >= 0)
++			slot = idx + 2;
++	} else if ((dsq_id & SCX_DSQ_LOCAL_ON) == SCX_DSQ_LOCAL_ON) {
++		s32 tcpu = (s32)(dsq_id & SCX_DSQ_LOCAL_CPU_MASK);
++		if (tcpu >= 0 && tcpu < nr_cpu_ids)
++			oem->selected_cpu = tcpu;
++		slot = 1;
++	}
++
++	scx_task_insert_on_cpu(p, cpu, slot, slice, vtime, use_vtime, enq_flags);
++	return true;
++}
++
++__used noinline bool scx_bpf_dsq_insert___v2(struct task_struct *p,
++						      u64 dsq_id, u64 slice,
++						      u64 enq_flags)
++{
++	return __scx_do_insert(p, dsq_id, slice, 0, false, enq_flags);
++}
++
++__used noinline void scx_bpf_dsq_insert(struct task_struct *p, u64 dsq_id,
++					     u64 slice, u64 enq_flags)
++{
++	__scx_do_insert(p, dsq_id, slice, 0, false, enq_flags);
++}
++
++__used noinline void scx_bpf_dispatch(struct task_struct *p, u64 dsq_id,
++					       u64 slice, u64 enq_flags)
++{
++	__scx_do_insert(p, dsq_id, slice, 0, false, enq_flags);
++}
++
++__used noinline bool __scx_bpf_dsq_insert_vtime(struct task_struct *p,
++						struct scx_bpf_dsq_insert_vtime_args *args)
++{
++	if (!args)
++		return false;
++	return __scx_do_insert(p, args->dsq_id, args->slice, args->vtime,
++			       true, args->enq_flags);
++}
++
++__used noinline void scx_bpf_dsq_insert_vtime(struct task_struct *p,
++						       u64 dsq_id, u64 slice,
++						       u64 vtime, u64 enq_flags)
++{
++	__scx_do_insert(p, dsq_id, slice, vtime, true, enq_flags);
++}
++
++__used noinline void scx_bpf_dispatch_vtime(struct task_struct *p,
++						     u64 dsq_id, u64 slice,
++						     u64 vtime, u64 enq_flags)
++{
++	__scx_do_insert(p, dsq_id, slice, vtime, true, enq_flags);
++}
++
++static bool __scx_move_to_local(u64 dsq_id)
++{
++	int cpu = this_cpu_read(scx_dispatch_cpu);
++	struct scx_cpu_rq *crq;
++	struct scx_task_oem *oem;
++	unsigned long flags;
++	int idx;
++	bool moved = false;
++
++	if (cpu < 0 || cpu >= nr_cpu_ids)
++		cpu = raw_smp_processor_id();
++
++	if (dsq_id == SCX_DSQ_GLOBAL || dsq_id == SCX_DSQ_LOCAL)
++		return false;
++
++	idx = scx_find_user_dsq_slot(dsq_id);
++	if (idx < 0)
++		return false;
++
++	crq = &per_cpu(scx_cpu_rqs, cpu);
++	raw_spin_lock_irqsave(&crq->lock, flags);
++	if (!list_empty(&crq->user_dsqs[idx])) {
++		oem = list_first_entry(&crq->user_dsqs[idx],
++				       struct scx_task_oem, node);
++		if (idx == 0)
++			list_move(&oem->node, &crq->local_dsq);
++		else
++			list_move_tail(&oem->node, &crq->local_dsq);
++		oem->dsq_slot = 1;
++		moved = true;
++	}
++	raw_spin_unlock_irqrestore(&crq->lock, flags);
++
++	return moved;
++}
++
++__used noinline bool scx_bpf_dsq_move_to_local(u64 dsq_id, u64 enq_flags)
++{
++	return __scx_move_to_local(dsq_id);
++}
++
++__used noinline bool scx_bpf_dsq_move_to_local___v2(u64 dsq_id, u64 enq_flags)
++{
++	return __scx_move_to_local(dsq_id);
++}
++
++__used noinline bool scx_bpf_consume(u64 dsq_id)
++{
++	return __scx_move_to_local(dsq_id);
++}
++
++__used noinline void scx_bpf_kick_cpu(s32 cpu, u64 flags)
++{
++	struct rq *rq;
++
++	if (cpu < 0 || cpu >= nr_cpu_ids || !cpu_online(cpu))
++		return;
++
++	rq = cpu_rq(cpu);
++	if (flags & SCX_KICK_PREEMPT) {
++		struct task_struct *curr = READ_ONCE(rq->curr);
++		if (curr && curr->sched_class == &fair_sched_class) {
++			struct scx_task_oem *oem = scx_task_data(curr);
++			oem->slice = 0;
++		}
++	}
++	if (cpu == raw_smp_processor_id()) {
++		set_tsk_need_resched(current);
++		set_preempt_need_resched();
++	} else {
++		smp_send_reschedule(cpu);
++	}
++}
++
++__used noinline s32 scx_bpf_task_cpu(const struct task_struct *p)
++{
++	if (!p)
++		return 0;
++	return task_cpu(p);
++}
++
++__used noinline bool scx_bpf_task_running(const struct task_struct *p)
++{
++	if (!p)
++		return false;
++	return task_on_cpu(task_rq(p), (struct task_struct *)p);
++}
++
++__used noinline bool scx_bpf_task_set_slice(struct task_struct *p, u64 slice)
++{
++	struct scx_task_oem *oem;
++
++	if (!p)
++		return false;
++	oem = scx_task_data(p);
++	oem->slice = slice;
++	return true;
++}
++
++__used noinline bool scx_bpf_task_set_dsq_vtime(struct task_struct *p, u64 vtime)
++{
++	struct scx_task_oem *oem;
++
++	if (!p)
++		return false;
++	oem = scx_task_data(p);
++	oem->dsq_vtime = vtime;
++	return true;
++}
++
++__used noinline void scx_bpf_cpuperf_set(s32 cpu, u32 perf)
++{
++	if (cpu < 0 || cpu >= nr_cpu_ids)
++		return;
++	per_cpu(scx_cpu_rqs.cpuperf_target, cpu) = perf;
++}
++
++__used noinline u32 scx_bpf_cpuperf_cap(s32 cpu)
++{
++	if (cpu < 0 || cpu >= nr_cpu_ids)
++		return 1024;
++	return arch_scale_cpu_capacity(cpu);
++}
++
++__used noinline u32 scx_bpf_cpuperf_cur(s32 cpu)
++{
++	if (cpu < 0 || cpu >= nr_cpu_ids)
++		return 1024;
++	return arch_scale_freq_capacity(cpu);
++}
++
++__used noinline const struct cpumask *scx_bpf_get_idle_cpumask(void)
++{
++	return &scx_idle_cpumask_storage;
++}
++
++__used noinline const struct cpumask *scx_bpf_get_idle_smtmask(void)
++{
++	return &scx_idle_cpumask_storage;
++}
++
++__used noinline void scx_bpf_put_cpumask(const struct cpumask *cpumask)
++{
++}
++
++__used noinline void scx_bpf_put_idle_cpumask(const struct cpumask *cpumask)
++{
++}
++
++__used noinline bool scx_bpf_test_and_clear_cpu_idle(s32 cpu)
++{
++	if (cpu < 0 || cpu >= nr_cpu_ids)
++		return false;
++	return cpumask_test_and_clear_cpu(cpu, &scx_idle_cpumask_storage);
++}
++
++__used noinline s32 scx_bpf_pick_idle_cpu(const cpumask_t *cpus_allowed, u64 flags)
++{
++	int cpu;
++
++	if (!cpus_allowed)
++		return -EBUSY;
++
++	for_each_cpu_and(cpu, &scx_idle_cpumask_storage, cpus_allowed) {
++		if (cpumask_test_and_clear_cpu(cpu, &scx_idle_cpumask_storage))
++			return cpu;
++	}
++	return -EBUSY;
++}
++
++__used noinline s32 scx_bpf_select_cpu_dfl(struct task_struct *p, s32 prev_cpu,
++					   u64 wake_flags, bool *is_idle)
++{
++	s32 cpu;
++
++	if (!p)
++		return prev_cpu;
++
++	if (prev_cpu >= 0 && prev_cpu < nr_cpu_ids &&
++	    cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
++	    cpumask_test_and_clear_cpu(prev_cpu, &scx_idle_cpumask_storage)) {
++		if (is_idle)
++			*is_idle = true;
++		return prev_cpu;
++	}
++
++	cpu = scx_bpf_pick_idle_cpu(p->cpus_ptr, 0);
++	if (cpu >= 0) {
++		if (is_idle)
++			*is_idle = true;
++		return cpu;
++	}
++
++	if (is_idle)
++		*is_idle = false;
++	return prev_cpu;
++}
++
++__used noinline bool bpf_cpumask_test_cpu(u32 cpu, const struct cpumask *cpumask)
++{
++	if (!cpumask || cpu >= nr_cpu_ids)
++		return false;
++	return cpumask_test_cpu(cpu, cpumask);
++}
++
++__used noinline u32 scx_bpf_nr_cpu_ids(void)
++{
++	return nr_cpu_ids;
++}
++
++__used noinline u64 scx_bpf_now(void)
++{
++	return ktime_get_ns();
++}
++
++__used noinline s32 scx_bpf_dsq_nr_queued(u64 dsq_id)
++{
++	int cpu, idx;
++	s32 tot = 0;
++
++	if (dsq_id == SCX_DSQ_LOCAL) {
++		cpu = raw_smp_processor_id();
++		return READ_ONCE(per_cpu(scx_cpu_rqs.nr_queued, cpu));
++	}
++	idx = scx_find_user_dsq_slot(dsq_id);
++	if (idx < 0)
++		return 0;
++	for_each_online_cpu(cpu) {
++		struct scx_cpu_rq *crq = &per_cpu(scx_cpu_rqs, cpu);
++		tot += READ_ONCE(crq->nr_queued);
++	}
++	return tot;
++}
++
++__used noinline u32 scx_bpf_dispatch_nr_slots(void)
++{
++	return SCX_DSP_DFL_MAX_BATCH;
++}
++
++__used noinline void scx_bpf_dispatch_cancel(void)
++{
++}
++
++__used noinline void scx_bpf_exit_bstr(s64 exit_code, char *fmt,
++				       unsigned long long *data, u32 data__sz)
++{
++	scx_active_exit_info.kind = SCX_EXIT_UNREG_BPF;
++	scx_active_exit_info.exit_code = exit_code;
++}
++
++__used noinline void scx_bpf_error_bstr(char *fmt, unsigned long long *data,
++					u32 data__sz)
++{
++	scx_active_exit_info.kind = SCX_EXIT_ERROR_BPF;
++}
++
++__used noinline void scx_bpf_dump_bstr(char *fmt, unsigned long long *data,
++				       u32 data__sz)
++{
++}
++
++
++struct bpf_cpumask {
++	cpumask_t cpumask;
++	refcount_t usage;
++};
++
++__used noinline const struct cpumask *scx_bpf_get_online_cpumask(void)
++{
++	return cpu_online_mask;
++}
++
++__used noinline const struct cpumask *scx_bpf_get_possible_cpumask(void)
++{
++	return cpu_possible_mask;
++}
++
++__used noinline struct task_struct *scx_bpf_cpu_curr(s32 cpu)
++{
++	if (cpu < 0 || cpu >= nr_cpu_ids || !cpu_online(cpu))
++		return NULL;
++	return READ_ONCE(cpu_rq(cpu)->curr);
++}
++
++__used noinline struct task_struct *scx_bpf_dsq_peek(u64 dsq_id)
++{
++	int cpu = raw_smp_processor_id();
++	struct scx_cpu_rq *crq = &per_cpu(scx_cpu_rqs, cpu);
++	struct task_struct *p = NULL;
++	struct scx_task_oem *oem;
++	unsigned long flags;
++	int idx;
++
++	idx = scx_find_user_dsq_slot(dsq_id);
++	if (idx < 0)
++		return NULL;
++
++	raw_spin_lock_irqsave(&crq->lock, flags);
++	if (!list_empty(&crq->user_dsqs[idx])) {
++		oem = list_first_entry(&crq->user_dsqs[idx],
++				       struct scx_task_oem, node);
++		p = container_of((u64 *)oem, struct task_struct,
++				 android_oem_data1[0]);
++	}
++	raw_spin_unlock_irqrestore(&crq->lock, flags);
++	return p;
++}
++
++__used noinline void bpf_rcu_read_lock(void)
++{
++	rcu_read_lock();
++}
++
++__used noinline void bpf_rcu_read_unlock(void)
++{
++	rcu_read_unlock();
++}
++
++__used noinline struct bpf_cpumask *bpf_cpumask_create(void)
++{
++	struct bpf_cpumask *cpumask;
++
++	cpumask = kzalloc(sizeof(*cpumask), GFP_ATOMIC);
++	if (!cpumask)
++		return NULL;
++	refcount_set(&cpumask->usage, 1);
++	return cpumask;
++}
++
++__used noinline void bpf_cpumask_release(struct bpf_cpumask *cpumask)
++{
++	if (cpumask && refcount_dec_and_test(&cpumask->usage))
++		kfree(cpumask);
++}
++
++__used noinline struct bpf_cpumask *bpf_cpumask_acquire(struct bpf_cpumask *cpumask)
++{
++	if (cpumask)
++		refcount_inc(&cpumask->usage);
++	return cpumask;
++}
++
++__used noinline void bpf_cpumask_clear(struct bpf_cpumask *cpumask)
++{
++	if (cpumask)
++		cpumask_clear(&cpumask->cpumask);
++}
++
++__used noinline void bpf_cpumask_set_cpu(u32 cpu, struct bpf_cpumask *cpumask)
++{
++	if (cpumask && cpu < nr_cpu_ids)
++		cpumask_set_cpu(cpu, &cpumask->cpumask);
++}
++
++__used noinline void bpf_cpumask_clear_cpu(u32 cpu, struct bpf_cpumask *cpumask)
++{
++	if (cpumask && cpu < nr_cpu_ids)
++		cpumask_clear_cpu(cpu, &cpumask->cpumask);
++}
++
++__used noinline bool bpf_cpumask_test_and_set_cpu(u32 cpu, struct bpf_cpumask *cpumask)
++{
++	if (!cpumask || cpu >= nr_cpu_ids)
++		return false;
++	return cpumask_test_and_set_cpu(cpu, &cpumask->cpumask);
++}
++
++__used noinline bool bpf_cpumask_test_and_clear_cpu(u32 cpu, struct bpf_cpumask *cpumask)
++{
++	if (!cpumask || cpu >= nr_cpu_ids)
++		return false;
++	return cpumask_test_and_clear_cpu(cpu, &cpumask->cpumask);
++}
++
++__used noinline bool bpf_cpumask_and(struct bpf_cpumask *dst,
++				     const struct cpumask *src1,
++				     const struct cpumask *src2)
++{
++	if (!dst || !src1 || !src2)
++		return false;
++	return cpumask_and(&dst->cpumask, src1, src2);
++}
++
++__used noinline void bpf_cpumask_or(struct bpf_cpumask *dst,
++				    const struct cpumask *src1,
++				    const struct cpumask *src2)
++{
++	if (dst && src1 && src2)
++		cpumask_or(&dst->cpumask, src1, src2);
++}
++
++__used noinline void bpf_cpumask_xor(struct bpf_cpumask *dst,
++				     const struct cpumask *src1,
++				     const struct cpumask *src2)
++{
++	if (dst && src1 && src2)
++		cpumask_xor(&dst->cpumask, src1, src2);
++}
++
++__used noinline bool bpf_cpumask_equal(const struct cpumask *src1,
++				       const struct cpumask *src2)
++{
++	if (!src1 || !src2)
++		return false;
++	return cpumask_equal(src1, src2);
++}
++
++__used noinline bool bpf_cpumask_intersects(const struct cpumask *src1,
++					    const struct cpumask *src2)
++{
++	if (!src1 || !src2)
++		return false;
++	return cpumask_intersects(src1, src2);
++}
++
++__used noinline bool bpf_cpumask_subset(const struct cpumask *src1,
++					const struct cpumask *src2)
++{
++	if (!src1 || !src2)
++		return false;
++	return cpumask_subset(src1, src2);
++}
++
++__used noinline bool bpf_cpumask_empty(const struct cpumask *cpumask)
++{
++	if (!cpumask)
++		return true;
++	return cpumask_empty(cpumask);
++}
++
++__used noinline bool bpf_cpumask_full(const struct cpumask *cpumask)
++{
++	if (!cpumask)
++		return false;
++	return cpumask_full(cpumask);
++}
++
++__used noinline void bpf_cpumask_copy(struct bpf_cpumask *dst,
++				      const struct cpumask *src)
++{
++	if (dst && src)
++		cpumask_copy(&dst->cpumask, src);
++}
++
++__used noinline u32 bpf_cpumask_weight(const struct cpumask *cpumask)
++{
++	if (!cpumask)
++		return 0;
++	return cpumask_weight(cpumask);
++}
++
++__used noinline u32 bpf_cpumask_any_distribute(const struct cpumask *cpumask)
++{
++	if (!cpumask)
++		return nr_cpu_ids;
++	return cpumask_first(cpumask);
++}
++
++__used noinline u32 bpf_cpumask_any_and_distribute(const struct cpumask *src1,
++						   const struct cpumask *src2)
++{
++	if (!src1 || !src2)
++		return nr_cpu_ids;
++	return cpumask_first_and(src1, src2);
++}
++
++__diag_pop();
++
++BTF_SET8_START(bpf_sched_ext_kfunc_ids)
++BTF_ID_FLAGS(func, scx_bpf_create_dsq, KF_SLEEPABLE)
++BTF_ID_FLAGS(func, scx_bpf_destroy_dsq)
++BTF_ID_FLAGS(func, scx_bpf_dsq_insert___v2)
++BTF_ID_FLAGS(func, scx_bpf_dsq_insert)
++BTF_ID_FLAGS(func, scx_bpf_dispatch)
++BTF_ID_FLAGS(func, __scx_bpf_dsq_insert_vtime)
++BTF_ID_FLAGS(func, scx_bpf_dsq_insert_vtime)
++BTF_ID_FLAGS(func, scx_bpf_dispatch_vtime)
++BTF_ID_FLAGS(func, scx_bpf_dsq_move_to_local)
++BTF_ID_FLAGS(func, scx_bpf_dsq_move_to_local___v2)
++BTF_ID_FLAGS(func, scx_bpf_consume)
++BTF_ID_FLAGS(func, scx_bpf_kick_cpu)
++BTF_ID_FLAGS(func, scx_bpf_task_cpu)
++BTF_ID_FLAGS(func, scx_bpf_task_running)
++BTF_ID_FLAGS(func, scx_bpf_task_set_slice)
++BTF_ID_FLAGS(func, scx_bpf_task_set_dsq_vtime)
++BTF_ID_FLAGS(func, scx_bpf_cpuperf_set)
++BTF_ID_FLAGS(func, scx_bpf_cpuperf_cap)
++BTF_ID_FLAGS(func, scx_bpf_cpuperf_cur)
++BTF_ID_FLAGS(func, scx_bpf_get_idle_cpumask)
++BTF_ID_FLAGS(func, scx_bpf_get_idle_smtmask)
++BTF_ID_FLAGS(func, scx_bpf_put_cpumask)
++BTF_ID_FLAGS(func, scx_bpf_put_idle_cpumask)
++BTF_ID_FLAGS(func, scx_bpf_test_and_clear_cpu_idle)
++BTF_ID_FLAGS(func, scx_bpf_pick_idle_cpu)
++BTF_ID_FLAGS(func, scx_bpf_select_cpu_dfl)
++BTF_ID_FLAGS(func, bpf_cpumask_test_cpu)
++BTF_ID_FLAGS(func, scx_bpf_nr_cpu_ids)
++BTF_ID_FLAGS(func, scx_bpf_now)
++BTF_ID_FLAGS(func, scx_bpf_dsq_nr_queued)
++BTF_ID_FLAGS(func, scx_bpf_dispatch_nr_slots)
++BTF_ID_FLAGS(func, scx_bpf_dispatch_cancel)
++BTF_ID_FLAGS(func, scx_bpf_exit_bstr)
++BTF_ID_FLAGS(func, scx_bpf_error_bstr)
++BTF_ID_FLAGS(func, scx_bpf_dump_bstr)
++BTF_ID_FLAGS(func, scx_bpf_get_online_cpumask)
++BTF_ID_FLAGS(func, scx_bpf_get_possible_cpumask)
++BTF_ID_FLAGS(func, scx_bpf_cpu_curr, KF_RET_NULL)
++BTF_ID_FLAGS(func, scx_bpf_dsq_peek, KF_RET_NULL)
++BTF_ID_FLAGS(func, bpf_rcu_read_lock)
++BTF_ID_FLAGS(func, bpf_rcu_read_unlock)
++BTF_ID_FLAGS(func, bpf_cpumask_create, KF_ACQUIRE | KF_RET_NULL)
++BTF_ID_FLAGS(func, bpf_cpumask_release, KF_RELEASE)
++BTF_ID_FLAGS(func, bpf_cpumask_acquire, KF_ACQUIRE)
++BTF_ID_FLAGS(func, bpf_cpumask_clear)
++BTF_ID_FLAGS(func, bpf_cpumask_set_cpu)
++BTF_ID_FLAGS(func, bpf_cpumask_clear_cpu)
++BTF_ID_FLAGS(func, bpf_cpumask_test_and_set_cpu)
++BTF_ID_FLAGS(func, bpf_cpumask_test_and_clear_cpu)
++BTF_ID_FLAGS(func, bpf_cpumask_and)
++BTF_ID_FLAGS(func, bpf_cpumask_or)
++BTF_ID_FLAGS(func, bpf_cpumask_xor)
++BTF_ID_FLAGS(func, bpf_cpumask_equal)
++BTF_ID_FLAGS(func, bpf_cpumask_intersects)
++BTF_ID_FLAGS(func, bpf_cpumask_subset)
++BTF_ID_FLAGS(func, bpf_cpumask_empty)
++BTF_ID_FLAGS(func, bpf_cpumask_full)
++BTF_ID_FLAGS(func, bpf_cpumask_copy)
++BTF_ID_FLAGS(func, bpf_cpumask_weight)
++BTF_ID_FLAGS(func, bpf_cpumask_any_distribute)
++BTF_ID_FLAGS(func, bpf_cpumask_any_and_distribute)
++BTF_SET8_END(bpf_sched_ext_kfunc_ids)
++
++static const struct btf_kfunc_id_set bpf_sched_ext_kfunc_set = {
++	.owner = THIS_MODULE,
++	.set   = &bpf_sched_ext_kfunc_ids,
++};
++
++/* ==========================================================================
++ * BPF struct_ops Registration (bpf_sched_ext_ops)
++ * ========================================================================== */
++
++extern struct bpf_struct_ops bpf_sched_ext_ops;
++extern const struct bpf_func_proto bpf_get_current_task_proto;
++extern const struct bpf_func_proto bpf_get_current_task_btf_proto;
++extern const struct bpf_func_proto bpf_probe_read_kernel_proto;
++extern const struct bpf_func_proto bpf_probe_read_kernel_str_proto;
++
++static const struct bpf_func_proto *
++bpf_sched_ext_get_func_proto(enum bpf_func_id func_id,
++			     const struct bpf_prog *prog)
++{
++	switch (func_id) {
++	case BPF_FUNC_task_storage_get:
++		return &bpf_task_storage_get_proto;
++	case BPF_FUNC_task_storage_delete:
++		return &bpf_task_storage_delete_proto;
++	case BPF_FUNC_get_current_task:
++		return &bpf_get_current_task_proto;
++	case BPF_FUNC_get_current_task_btf:
++		return &bpf_get_current_task_btf_proto;
++	case BPF_FUNC_probe_read_kernel:
++		return &bpf_probe_read_kernel_proto;
++	case BPF_FUNC_probe_read_kernel_str:
++		return &bpf_probe_read_kernel_str_proto;
++	case BPF_FUNC_ktime_get_coarse_ns:
++		return &bpf_ktime_get_coarse_ns_proto;
++	case BPF_FUNC_get_smp_processor_id:
++		return &bpf_get_smp_processor_id_proto;
++	default:
++		return bpf_base_func_proto(func_id);
++	}
++}
++
++static bool bpf_sched_ext_is_valid_access(int off, int size,
++					  enum bpf_access_type type,
++					  const struct bpf_prog *prog,
++					  struct bpf_insn_access_aux *info)
++{
++	return bpf_tracing_btf_ctx_access(off, size, type, prog, info);
++}
++
++static int bpf_sched_ext_btf_struct_access(struct bpf_verifier_log *log,
++					   const struct btf *btf,
++					   const struct btf_type *t, int off,
++					   int size, enum bpf_access_type atype,
++					   u32 *next_btf_id,
++					   enum bpf_type_flag *flag)
++{
++	if (atype == BPF_READ)
++		return btf_struct_access(log, btf, t, off, size, atype,
++					 next_btf_id, flag);
++	return -EACCES;
++}
++
++static const struct bpf_verifier_ops bpf_sched_ext_verifier_ops = {
++	.get_func_proto		= bpf_sched_ext_get_func_proto,
++	.is_valid_access	= bpf_sched_ext_is_valid_access,
++	.btf_struct_access	= bpf_sched_ext_btf_struct_access,
++};
++
++static int bpf_sched_ext_init(struct btf *btf)
++{
++	BTF_TYPE_EMIT(struct __scx_btf_type_holder);
++	return 0;
++}
++
++static int bpf_sched_ext_check_member(const struct btf_type *t,
++				      const struct btf_member *member)
++{
++	return 0;
++}
++
++static int bpf_sched_ext_init_member(const struct btf_type *t,
++				     const struct btf_member *member,
++				     void *kdata, const void *udata)
++{
++	const struct sched_ext_ops *uops = udata;
++	struct sched_ext_ops *ops = kdata;
++	u32 moff = __btf_member_bit_offset(t, member) / 8;
++
++	switch (moff) {
++	case offsetof(struct sched_ext_ops, dispatch_max_batch):
++		ops->dispatch_max_batch = uops->dispatch_max_batch;
++		return 1;
++	case offsetof(struct sched_ext_ops, flags):
++		ops->flags = uops->flags;
++		return 1;
++	case offsetof(struct sched_ext_ops, timeout_ms):
++		ops->timeout_ms = uops->timeout_ms;
++		return 1;
++	case offsetof(struct sched_ext_ops, exit_dump_len):
++		ops->exit_dump_len = uops->exit_dump_len;
++		return 1;
++	case offsetof(struct sched_ext_ops, hotplug_seq):
++		ops->hotplug_seq = uops->hotplug_seq;
++		return 1;
++	case offsetof(struct sched_ext_ops, name):
++		if (bpf_obj_name_cpy(ops->name, uops->name,
++				     sizeof(ops->name)) <= 0)
++			return -EINVAL;
++		return 1;
++	}
++	return 0;
++}
++
++static void scx_reset_all_queues(void)
++{
++	int cpu, i;
++
++	for_each_possible_cpu(cpu) {
++		struct scx_cpu_rq *crq = &per_cpu(scx_cpu_rqs, cpu);
++		struct scx_task_oem *oem, *tmp;
++		unsigned long flags;
++
++		raw_spin_lock_irqsave(&crq->lock, flags);
++		list_for_each_entry_safe(oem, tmp, &crq->local_dsq, node) {
++			list_del_init(&oem->node);
++			oem->dsq_slot = 0;
++			oem->queued_cpu = -1;
++			oem->flags &= ~SCX_TF_QUEUED;
++		}
++		for (i = 0; i < SCX_MAX_USER_DSQS; i++) {
++			list_for_each_entry_safe(oem, tmp, &crq->user_dsqs[i], node) {
++				list_del_init(&oem->node);
++				oem->dsq_slot = 0;
++				oem->queued_cpu = -1;
++				oem->flags &= ~SCX_TF_QUEUED;
++			}
++		}
++		crq->nr_queued = 0;
++		raw_spin_unlock_irqrestore(&crq->lock, flags);
++	}
++}
++
++static __nocfi int bpf_sched_ext_reg(void *kdata)
++{
++	struct sched_ext_ops *ops = kdata;
++	struct task_struct *g, *p;
++	int ret = 0;
++
++	mutex_lock(&scx_ops_mutex);
++	if (scx_enabled()) {
++		mutex_unlock(&scx_ops_mutex);
++		return -EBUSY;
++	}
++
++	scx_reset_all_queues();
++	memset(&scx_active_exit_info, 0, sizeof(scx_active_exit_info));
++	scx_active_exit_info.kind = SCX_EXIT_NONE;
++	scx_active_exit_info.exit_cpu = -1;
++	scx_active_exit_info.reason = scx_exit_reason_buf;
++	scx_active_exit_info.msg = scx_exit_msg_buf;
++	scx_active_exit_info.dump = scx_exit_dump_buf;
++
++	memcpy(&scx_active_ops, ops, sizeof(scx_active_ops));
++
++	if (scx_active_ops.init) {
++		ret = scx_active_ops.init();
++		if (ret) {
++			memset(&scx_active_ops, 0, sizeof(scx_active_ops));
++			mutex_unlock(&scx_ops_mutex);
++			return ret;
++		}
++	}
++
++	rcu_read_lock();
++	for_each_process_thread(g, p) {
++		struct scx_task_oem *oem = scx_task_data(p);
++		if (scx_active_ops.init_task && !(oem->flags & SCX_TF_INITED)) {
++			struct scx_init_task_args args = { .fork = false };
++			scx_active_ops.init_task(p, &args);
++			oem->flags |= SCX_TF_INITED;
++		}
++		if (scx_active_ops.enable && p->sched_class == &fair_sched_class)
++			scx_active_ops.enable(p);
++	}
++	rcu_read_unlock();
++
++	atomic64_inc(&scx_enable_seq);
++	static_branch_enable(&scx_ops_enabled_key);
++	pr_info("sched_ext: BPF scheduler \"%s\" enabled\n", scx_active_ops.name);
++	mutex_unlock(&scx_ops_mutex);
++	return 0;
++}
++
++static __nocfi void bpf_sched_ext_unreg(void *kdata)
++{
++	mutex_lock(&scx_ops_mutex);
++	if (!scx_enabled()) {
++		mutex_unlock(&scx_ops_mutex);
++		return;
++	}
++
++	static_branch_disable(&scx_ops_enabled_key);
++	synchronize_rcu();
++
++	if (scx_active_exit_info.kind == SCX_EXIT_NONE)
++		scx_active_exit_info.kind = SCX_EXIT_UNREG;
++
++	if (scx_active_ops.exit)
++		scx_active_ops.exit(&scx_active_exit_info);
++
++	scx_reset_all_queues();
++	pr_info("sched_ext: BPF scheduler \"%s\" disabled\n", scx_active_ops.name);
++	memset(&scx_active_ops, 0, sizeof(scx_active_ops));
++	mutex_unlock(&scx_ops_mutex);
++}
++
++struct bpf_struct_ops bpf_sched_ext_ops = {
++	.verifier_ops	= &bpf_sched_ext_verifier_ops,
++	.reg		= bpf_sched_ext_reg,
++	.unreg		= bpf_sched_ext_unreg,
++	.check_member	= bpf_sched_ext_check_member,
++	.init_member	= bpf_sched_ext_init_member,
++	.init		= bpf_sched_ext_init,
++	.name		= "sched_ext_ops",
++};
++
++/* ==========================================================================
++ * Scheduler Hooks Called from fair.c
++ * ========================================================================== */
++
++__nocfi int scx_select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
++{
++	struct scx_task_oem *oem;
++	s32 target_cpu = -1;
++
++	if (!scx_enabled() || !scx_active_ops.select_cpu)
++		return -1;
++
++	if (p->nr_cpus_allowed <= 1 || is_migration_disabled(p))
++		return -1;
++
++	oem = scx_task_data(p);
++	oem->selected_cpu = -1;
++
++	this_cpu_write(scx_in_select_cpu, 1);
++	rcu_read_lock();
++	target_cpu = scx_active_ops.select_cpu(p, prev_cpu, (u64)wake_flags);
++	rcu_read_unlock();
++	this_cpu_write(scx_in_select_cpu, 0);
++
++	if (oem->selected_cpu >= 0 && oem->selected_cpu < nr_cpu_ids &&
++	    cpumask_test_cpu(oem->selected_cpu, p->cpus_ptr) &&
++	    cpu_online(oem->selected_cpu)) {
++		return oem->selected_cpu;
++	}
++
++	if (target_cpu >= 0 && target_cpu < nr_cpu_ids &&
++	    cpumask_test_cpu(target_cpu, p->cpus_ptr) &&
++	    cpu_online(target_cpu)) {
++		oem->selected_cpu = target_cpu;
++		return target_cpu;
++	}
++
++	return -1;
++}
++
++__nocfi void scx_enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
++{
++	struct scx_task_oem *oem;
++	int cpu = cpu_of(rq);
++	u64 enq_flags = 0;
++
++	cpumask_clear_cpu(cpu, &scx_idle_cpumask_storage);
++
++	if (!scx_enabled())
++		return;
++
++	oem = scx_task_data(p);
++	oem->weight = p->prio < 120 ? 200 : 100;
++
++	if (flags & ENQUEUE_WAKEUP)
++		enq_flags |= SCX_ENQ_WAKEUP;
++	if (flags & ENQUEUE_HEAD)
++		enq_flags |= SCX_ENQ_HEAD;
++
++	rcu_read_lock();
++	if (scx_active_ops.init_task && unlikely(!(oem->flags & SCX_TF_INITED))) {
++		struct scx_init_task_args args = { .fork = false };
++		scx_active_ops.init_task(p, &args);
++		oem->flags |= SCX_TF_INITED;
++	}
++
++	if ((flags & ENQUEUE_WAKEUP) && scx_active_ops.runnable)
++		scx_active_ops.runnable(p, enq_flags);
++
++	if (oem->flags & SCX_TF_DIRECT_LOCAL) {
++		oem->flags &= ~SCX_TF_DIRECT_LOCAL;
++		scx_task_insert_on_cpu(p, cpu, 1, oem->slice, 0, false, enq_flags);
++	} else if (scx_active_ops.enqueue) {
++		scx_active_ops.enqueue(p, enq_flags);
++		if (!(oem->flags & SCX_TF_QUEUED))
++			scx_task_insert_on_cpu(p, cpu, 1, SCX_SLICE_DFL, 0, false, enq_flags);
++	} else {
++		scx_task_insert_on_cpu(p, cpu, 1, SCX_SLICE_DFL, 0, false, enq_flags);
++	}
++	rcu_read_unlock();
++}
++
++__nocfi void scx_dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
++{
++	scx_task_unlink(p);
++
++	if (!scx_enabled())
++		return;
++
++	rcu_read_lock();
++	if ((flags & DEQUEUE_SLEEP) && scx_active_ops.stopping)
++		scx_active_ops.stopping(p, false);
++	if (scx_active_ops.dequeue)
++		scx_active_ops.dequeue(p, (flags & DEQUEUE_SLEEP) ? SCX_DEQ_SLEEP : 0);
++	rcu_read_unlock();
++}
++
++__nocfi void scx_put_prev_task_fair(struct rq *rq, struct task_struct *prev)
++{
++	if (!scx_enabled())
++		return;
++
++	rcu_read_lock();
++	if (scx_active_ops.stopping && prev->on_rq)
++		scx_active_ops.stopping(prev, true);
++	rcu_read_unlock();
++
++	if (prev->on_rq == TASK_ON_RQ_QUEUED && task_rq(prev) == rq) {
++		struct scx_task_oem *oem = scx_task_data(prev);
++		if (!(oem->flags & SCX_TF_QUEUED)) {
++			if (scx_active_ops.enqueue) {
++				rcu_read_lock();
++				scx_active_ops.enqueue(prev, 0);
++				rcu_read_unlock();
++			}
++			if (!(oem->flags & SCX_TF_QUEUED))
++				scx_task_insert_on_cpu(prev, cpu_of(rq), 1,
++						       SCX_SLICE_DFL, 0, false, 0);
++		}
++	}
++}
++
++static bool scx_task_can_be_picked(struct rq *rq, struct task_struct *p,
++				   struct task_struct *prev)
++{
++	struct sched_entity *se;
++
++	if (!p || p->sched_class != &fair_sched_class)
++		return false;
++	if ((p != prev && p->on_cpu) || p->on_rq != TASK_ON_RQ_QUEUED)
++		return false;
++	if (task_cpu(p) != cpu_of(rq))
++		return false;
++	if (cfs_rq_of(&p->se)->curr == &p->se)
++		return false;
++
++	for (se = &p->se; se; se = se->parent) {
++		if (!se->on_rq)
++			return false;
++#ifdef CONFIG_CFS_BANDWIDTH
++		if (cfs_rq_of(se)->throttled)
++			return false;
++#endif
++	}
++	return true;
++}
++
++extern void set_next_entity(struct cfs_rq *cfs_rq, struct sched_entity *se);
++
++__nocfi void scx_replace_next_task_fair(struct rq *rq, struct task_struct **p_out,
++				struct sched_entity **se_out, bool *repick_out,
++				struct task_struct *prev)
++{
++	int cpu = cpu_of(rq);
++	struct scx_cpu_rq *crq = &per_cpu(scx_cpu_rqs, cpu);
++	struct task_struct *next = NULL;
++	struct scx_task_oem *oem, *tmp;
++	unsigned long flags;
++
++	if (!scx_enabled())
++		return;
++
++	if ((!list_empty(&crq->user_dsqs[0]) || list_empty(&crq->local_dsq)) &&
++	    scx_active_ops.dispatch) {
++		this_cpu_write(scx_dispatch_cpu, cpu);
++		rcu_read_lock();
++		scx_active_ops.dispatch(cpu, prev);
++		rcu_read_unlock();
++		this_cpu_write(scx_dispatch_cpu, -1);
++	}
++
++	raw_spin_lock_irqsave(&crq->lock, flags);
++	list_for_each_entry_safe(oem, tmp, &crq->local_dsq, node) {
++		struct task_struct *cand = container_of((u64 *)oem,
++							struct task_struct,
++							android_oem_data1[0]);
++		list_del_init(&oem->node);
++		oem->dsq_slot = 0;
++		oem->queued_cpu = -1;
++		oem->flags &= ~SCX_TF_QUEUED;
++		if (crq->nr_queued > 0)
++			crq->nr_queued--;
++
++		if (scx_task_can_be_picked(rq, cand, prev)) {
++			next = cand;
++			break;
++		}
++	}
++	raw_spin_unlock_irqrestore(&crq->lock, flags);
++
++	if (!next)
++		return;
++
++	*p_out = next;
++	*se_out = &next->se;
++	*repick_out = true;
++
++	{
++		struct sched_entity *path[8];
++		struct sched_entity *se = &next->se;
++		int depth = 0;
++
++		for (; se && depth < 8; se = se->parent)
++			path[depth++] = se;
++		while (--depth >= 0) {
++			struct cfs_rq *cfs_rq = cfs_rq_of(path[depth]);
++			if (cfs_rq->curr != path[depth])
++				set_next_entity(cfs_rq, path[depth]);
++		}
++	}
++
++	if (scx_active_ops.running) {
++		rcu_read_lock();
++		scx_active_ops.running(next);
++		rcu_read_unlock();
++	}
++}
++
++__nocfi void scx_task_tick_fair(struct rq *rq, struct task_struct *curr, int queued)
++{
++	struct scx_task_oem *oem;
++
++	if (!scx_enabled() || !curr)
++		return;
++
++	oem = scx_task_data(curr);
++	if (scx_active_ops.tick) {
++		rcu_read_lock();
++		scx_active_ops.tick(curr);
++		rcu_read_unlock();
++	}
++
++	if (oem->slice > TICK_NSEC) {
++		oem->slice -= TICK_NSEC;
++	} else {
++		oem->slice = 0;
++		if (queued && rq->cfs.h_nr_running > 1)
++			resched_curr(rq);
++	}
++}
++
++void scx_notify_pick_idle(int cpu)
++{
++	if (cpu >= 0 && cpu < nr_cpu_ids)
++		cpumask_set_cpu(cpu, &scx_idle_cpumask_storage);
++}
++
++/* ==========================================================================
++ * /sys/kernel/sched_ext/ sysfs hierarchy
++ * ========================================================================== */
++
++static ssize_t state_show(struct kobject *kobj, struct kobj_attribute *attr,
++			  char *buf)
++{
++	return sysfs_emit(buf, "%s\n", scx_enabled() ? "enabled" : "disabled");
++}
++static struct kobj_attribute scx_attr_state = __ATTR_RO(state);
++
++static ssize_t hotplug_seq_show(struct kobject *kobj,
++				struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%lld\n", atomic64_read(&scx_hotplug_seq_cnt));
++}
++static struct kobj_attribute scx_attr_hotplug_seq = __ATTR_RO(hotplug_seq);
++
++static ssize_t enable_seq_show(struct kobject *kobj,
++			       struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%lld\n", atomic64_read(&scx_enable_seq));
++}
++static struct kobj_attribute scx_attr_enable_seq = __ATTR_RO(enable_seq);
++
++static ssize_t ops_show(struct kobject *kobj, struct kobj_attribute *attr,
++			char *buf)
++{
++	return sysfs_emit(buf, "%s\n", scx_enabled() ? scx_active_ops.name : "");
++}
++static struct kobj_attribute scx_root_attr_ops = __ATTR_RO(ops);
++
++static struct attribute *scx_top_attrs[] = {
++	&scx_attr_state.attr,
++	&scx_attr_hotplug_seq.attr,
++	&scx_attr_enable_seq.attr,
++	NULL,
++};
++
++static const struct attribute_group scx_top_attr_group = {
++	.attrs = scx_top_attrs,
++};
++
++static struct attribute *scx_root_attrs[] = {
++	&scx_root_attr_ops.attr,
++	NULL,
++};
++
++static const struct attribute_group scx_root_attr_group = {
++	.attrs = scx_root_attrs,
++};
++
++static struct kobject *scx_kobj;
++static struct kobject *scx_root_kobj;
++
++static int __init scx_ext_init(void)
++{
++	int cpu, i, ret;
++
++	cpumask_clear(&scx_idle_cpumask_storage);
++	for_each_possible_cpu(cpu) {
++		struct scx_cpu_rq *crq = &per_cpu(scx_cpu_rqs, cpu);
++
++		raw_spin_lock_init(&crq->lock);
++		INIT_LIST_HEAD(&crq->local_dsq);
++		for (i = 0; i < SCX_MAX_USER_DSQS; i++)
++			INIT_LIST_HEAD(&crq->user_dsqs[i]);
++		crq->nr_queued = 0;
++		crq->cpuperf_target = 1024;
++		per_cpu(scx_in_select_cpu, cpu) = 0;
++		per_cpu(scx_dispatch_cpu, cpu) = -1;
++	}
++
++	ret = register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS,
++					&bpf_sched_ext_kfunc_set);
++	if (ret)
++		pr_warn("sched_ext: failed to register kfunc set: %d\n", ret);
++
++	scx_kobj = kobject_create_and_add("sched_ext", kernel_kobj);
++	if (scx_kobj) {
++		if (sysfs_create_group(scx_kobj, &scx_top_attr_group) == 0) {
++			scx_root_kobj = kobject_create_and_add("root", scx_kobj);
++			if (scx_root_kobj)
++				(void)sysfs_create_group(scx_root_kobj,
++							 &scx_root_attr_group);
++		}
++	}
++
++	return 0;
++}
++late_initcall(scx_ext_init);
+-- 
+2.43.0
+
+

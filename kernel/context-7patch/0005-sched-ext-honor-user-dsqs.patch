@@ -1,0 +1,63 @@
+From 1775b709f57844875db44ee569c8536c808f1872 Mon Sep 17 00:00:00 2001
+From: Nhat-Trieu Huynh-Pham <trieu2.huynh@lge.com>
+Date: Wed, 4 Nov 2026 03:35:20 +0900
+Subject: [PATCH 5/7] sched_ext: Honor user DSQs in select_cpu and affinity in
+ SCX_DSQ_LOCAL_ON
+
+Change-Id: Ib0d9e28dc92938c1091c25530352e2895b306684
+---
+ kernel/sched/ext.c | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
+index c4bf31b973e8..e50c258142df 100644
+--- a/kernel/sched/ext.c
++++ b/kernel/sched/ext.c
+@@ -315,9 +315,21 @@ static bool __scx_do_insert(struct task_struct *p, u64 dsq_id, u64 slice,
+ 
+ 	oem = scx_task_data(p);
+ 	if (this_cpu_read(scx_in_select_cpu)) {
++		if ((dsq_id & SCX_DSQ_FLAG_BUILTIN) == 0) {
++			int idx = scx_find_user_dsq_slot(dsq_id);
++			if (idx >= 0) {
++				oem->slice = slice ? slice : SCX_SLICE_DFL;
++				if (use_vtime)
++					oem->dsq_vtime = vtime;
++				oem->dsq_slot = idx + 2;
++				oem->flags |= SCX_TF_DIRECT_LOCAL;
++				return true;
++			}
++		}
+ 		oem->slice = slice ? slice : SCX_SLICE_DFL;
+ 		if (use_vtime)
+ 			oem->dsq_vtime = vtime;
++		oem->dsq_slot = 1;
+ 		oem->flags |= SCX_TF_DIRECT_LOCAL;
+ 		if ((dsq_id & SCX_DSQ_LOCAL_ON) == SCX_DSQ_LOCAL_ON) {
+ 			s32 tcpu = (s32)(dsq_id & SCX_DSQ_LOCAL_CPU_MASK);
+@@ -334,7 +346,8 @@ static bool __scx_do_insert(struct task_struct *p, u64 dsq_id, u64 slice,
+ 			slot = idx + 2;
+ 	} else if ((dsq_id & SCX_DSQ_LOCAL_ON) == SCX_DSQ_LOCAL_ON) {
+ 		s32 tcpu = (s32)(dsq_id & SCX_DSQ_LOCAL_CPU_MASK);
+-		if (tcpu >= 0 && tcpu < nr_cpu_ids)
++		if (tcpu >= 0 && tcpu < nr_cpu_ids &&
++		    cpumask_test_cpu(tcpu, p->cpus_ptr))
+ 			oem->selected_cpu = tcpu;
+ 		slot = 1;
+ 	}
+@@ -1213,8 +1226,10 @@ __nocfi void scx_enqueue_task_fair(struct rq *rq, struct task_struct *p, int fla
+ 		scx_active_ops.runnable(p, enq_flags);
+ 
+ 	if (oem->flags & SCX_TF_DIRECT_LOCAL) {
++		u8 direct_slot = oem->dsq_slot >= 1 ? oem->dsq_slot : 1;
+ 		oem->flags &= ~SCX_TF_DIRECT_LOCAL;
+-		scx_task_insert_on_cpu(p, cpu, 1, oem->slice, 0, false, enq_flags);
++		scx_task_insert_on_cpu(p, cpu, direct_slot, oem->slice,
++				       oem->dsq_vtime, direct_slot > 1, enq_flags);
+ 	} else if (scx_active_ops.enqueue) {
+ 		scx_active_ops.enqueue(p, enq_flags);
+ 		if (!(oem->flags & SCX_TF_QUEUED))
+-- 
+2.43.0
+
+

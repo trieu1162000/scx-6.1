@@ -47,6 +47,9 @@ kernel tree that produces the running image:
 git am /path/to/scx-6.1/kernel/0001-scx-6.1-minimal-backport.patch
 ```
 
+The original 7-patch series is kept in `kernel/context-7patch/` for review
+context only; do not apply it together with the squashed patch.
+
 Required config and pahole/BTF notes are in [`kernel/README.md`](../../../kernel/README.md).
 At minimum:
 

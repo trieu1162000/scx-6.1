@@ -1,7 +1,20 @@
 # Kernel-side backport
 
-`0001-scx-6.1-minimal-backport.patch` adds `sched_ext` to the Android 14
-Linux 6.1 kernel.
+`0001-scx-6.1-minimal-backport.patch` is the canonical squashed patch that
+adds `sched_ext` to the Android 14 Linux 6.1 kernel. Apply it to the target
+kernel tree.
+
+`context-7patch/` keeps the original 7-patch series for review context only:
+
+- `0001-bpf-sleepable-struct-ops.patch`
+- `0002-sched-ext-kmi-clean-core.patch`
+- `0003-sched-fair-wire-cfs-hooks.patch`
+- `0004-sched-fair-preserve-enqueue-dequeue-flags.patch`
+- `0005-sched-ext-honor-user-dsqs.patch`
+- `0006-sched-ext-task-cpumask-rq-kfuncs.patch`
+- `0007-bpf-verifier-non-scalar-global-subprogs.patch`
+
+Do not apply both the squashed patch and the context series to the same tree.
 
 ## Apply
 
@@ -10,7 +23,7 @@ cd <kernel-tree>
 git am /path/to/kernel/0001-scx-6.1-minimal-backport.patch
 ```
 
-The patch applies to the tree that produces the running kernel image. On
+The patches apply to the tree that produces the running kernel image. On
 Qualcomm `kernel_platform` devices, verify which tree is built before
 enabling configs:
 

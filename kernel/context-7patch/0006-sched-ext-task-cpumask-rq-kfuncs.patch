@@ -1,0 +1,489 @@
+From 7f883d5e7ab35cda0a0e9bc41a226fcdde24c9c6 Mon Sep 17 00:00:00 2001
+From: Nhat-Trieu Huynh-Pham <trieu2.huynh@lge.com>
+Date: Wed, 4 Nov 2026 05:32:53 +0900
+Subject: [PATCH 6/7] sched_ext: Add task/cpumask/rq kfuncs and per-DSQ
+ accounting
+
+Export bpf_task_from_pid, bpf_task_acquire, bpf_task_release,
+scx_bpf_pick_any_cpu, scx_bpf_reenqueue_local, scx_bpf_nr_node_ids,
+scx_bpf_cpu_node, scx_bpf_cpu_rq, scx_bpf_locked_rq, bpf_cpumask_first,
+bpf_cpumask_first_zero, bpf_cpumask_setall, and bpf_cpumask_populate in
+bpf_sched_ext_kfunc_ids.
+
+Register bpf_sched_ext_kfunc_set for TRACING, RAW_TRACEPOINT, and
+SYSCALL in addition to STRUCT_OPS.
+
+Expand SCX_MAX_USER_DSQS to 64 and track per-DSQ queue depths with
+local_nr_queued and user_nr_queued. Populate scx_init_task_args.cgroup,
+and invoke ops.quiescent and ops.update_idle.
+
+Change-Id: Ibdc3d1d9e8f689708a0fc803ab9637b67289cd23
+---
+ include/linux/sched/ext.h |   1 +
+ kernel/bpf/btf.c          |   8 +-
+ kernel/sched/ext.c        | 234 ++++++++++++++++++++++++++++++++++++--
+ 3 files changed, 228 insertions(+), 15 deletions(-)
+
+diff --git a/include/linux/sched/ext.h b/include/linux/sched/ext.h
+index 95d7d9c6af3f..edc3be5dafe9 100644
+--- a/include/linux/sched/ext.h
++++ b/include/linux/sched/ext.h
+@@ -124,6 +124,7 @@ struct scx_exit_info {
+ 
+ struct scx_init_task_args {
+ 	bool			fork;
++	struct cgroup		*cgroup;
+ };
+ 
+ struct scx_exit_task_args {
+diff --git a/kernel/bpf/btf.c b/kernel/bpf/btf.c
+index a5c64552b399..94ab696df27d 100644
+--- a/kernel/bpf/btf.c
++++ b/kernel/bpf/btf.c
+@@ -7337,10 +7337,8 @@ static int btf_populate_kfunc_set(struct btf *btf, enum btf_kfunc_hook hook,
+ 	u32 set_cnt;
+ 	int ret;
+ 
+-	if (hook >= BTF_KFUNC_HOOK_MAX) {
+-		ret = -EINVAL;
+-		goto end;
+-	}
++	if (hook >= BTF_KFUNC_HOOK_MAX)
++		return -EINVAL;
+ 
+ 	if (!add_set->cnt)
+ 		return 0;
+@@ -7447,6 +7445,8 @@ static int bpf_prog_type_to_kfunc_hook(enum bpf_prog_type prog_type)
+ 	case BPF_PROG_TYPE_STRUCT_OPS:
+ 		return BTF_KFUNC_HOOK_STRUCT_OPS;
+ 	case BPF_PROG_TYPE_TRACING:
++	case BPF_PROG_TYPE_RAW_TRACEPOINT:
++	case BPF_PROG_TYPE_RAW_TRACEPOINT_WRITABLE:
+ 	case BPF_PROG_TYPE_LSM:
+ 		return BTF_KFUNC_HOOK_TRACING;
+ 	case BPF_PROG_TYPE_SYSCALL:
+diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
+index e50c258142df..2a9943802f9b 100644
+--- a/kernel/sched/ext.c
++++ b/kernel/sched/ext.c
+@@ -18,12 +18,13 @@
+ #include <linux/kobject.h>
+ #include <linux/sysfs.h>
+ #include <linux/cpumask.h>
++#include <linux/cgroup.h>
+ #include <linux/percpu.h>
+ #include <linux/spinlock.h>
+ #include <linux/rcupdate.h>
+ 
+ #define SCX_OEM_MAGIC		0x5c70U
+-#define SCX_MAX_USER_DSQS	16
++#define SCX_MAX_USER_DSQS	64
+ 
+ #define SCX_TF_QUEUED		(1U << 0)
+ #define SCX_TF_DIRECT_LOCAL	(1U << 1)
+@@ -36,7 +37,7 @@
+ struct scx_task_oem {
+ 	u64			dsq_vtime;	/* [0] */
+ 	u64			slice;		/* [1] */
+-	u16			dsq_slot;	/* [2] 0=none, 1=local, 2..17=user_dsqs[0..15] */
++	u16			dsq_slot;	/* [2] 0=none, 1=local, 2..65=user_dsqs[0..63] */
+ 	s16			selected_cpu;	/* [2] target cpu from select_cpu */
+ 	s16			queued_cpu;	/* [2] cpu whose scx_cpu_rq holds @node */
+ 	u16			magic;		/* [2] SCX_OEM_MAGIC */
+@@ -50,6 +51,8 @@ struct scx_cpu_rq {
+ 	struct list_head	local_dsq;
+ 	struct list_head	user_dsqs[SCX_MAX_USER_DSQS];
+ 	u32			nr_queued;
++	u32			local_nr_queued;
++	u32			user_nr_queued[SCX_MAX_USER_DSQS];
+ 	u32			cpuperf_target;
+ };
+ 
+@@ -178,6 +181,15 @@ static void scx_task_unlink(struct task_struct *p)
+ 		list_del_init(&oem->node);
+ 		if (crq->nr_queued > 0)
+ 			crq->nr_queued--;
++		if (oem->dsq_slot == 1) {
++			if (crq->local_nr_queued > 0)
++				crq->local_nr_queued--;
++		} else if (oem->dsq_slot >= 2 &&
++			   oem->dsq_slot < SCX_MAX_USER_DSQS + 2) {
++			u16 idx = oem->dsq_slot - 2;
++			if (crq->user_nr_queued[idx] > 0)
++				crq->user_nr_queued[idx]--;
++		}
+ 	} else {
+ 		INIT_LIST_HEAD(&oem->node);
+ 	}
+@@ -226,6 +238,7 @@ static void scx_task_insert_on_cpu(struct task_struct *p, int cpu, u16 slot,
+ 			list_add(&oem->node, head);
+ 		else
+ 			list_add_tail(&oem->node, head);
++		crq->local_nr_queued++;
+ 	} else {
+ 		struct scx_task_oem *pos;
+ 		bool inserted = false;
+@@ -246,6 +259,7 @@ static void scx_task_insert_on_cpu(struct task_struct *p, int cpu, u16 slot,
+ 			else
+ 				list_add_tail(&oem->node, head);
+ 		}
++		crq->user_nr_queued[slot - 2]++;
+ 	}
+ 
+ 	oem->dsq_slot = slot;
+@@ -426,6 +440,9 @@ static bool __scx_move_to_local(u64 dsq_id)
+ 			list_move(&oem->node, &crq->local_dsq);
+ 		else
+ 			list_move_tail(&oem->node, &crq->local_dsq);
++		if (crq->user_nr_queued[idx] > 0)
++			crq->user_nr_queued[idx]--;
++		crq->local_nr_queued++;
+ 		oem->dsq_slot = 1;
+ 		moved = true;
+ 	}
+@@ -568,6 +585,113 @@ __used noinline s32 scx_bpf_pick_idle_cpu(const cpumask_t *cpus_allowed, u64 fla
+ 	return -EBUSY;
+ }
+ 
++__used noinline s32 scx_bpf_pick_any_cpu(const cpumask_t *cpus_allowed, u64 flags)
++{
++	s32 cpu;
++
++	if (!cpus_allowed)
++		return -EBUSY;
++
++	cpu = scx_bpf_pick_idle_cpu(cpus_allowed, flags);
++	if (cpu >= 0)
++		return cpu;
++
++	cpu = cpumask_any_and_distribute(cpus_allowed, cpu_online_mask);
++	if (cpu < nr_cpu_ids)
++		return cpu;
++	return -EBUSY;
++}
++
++__used noinline u32 scx_bpf_reenqueue_local(void)
++{
++	int cpu = raw_smp_processor_id();
++	struct scx_cpu_rq *crq = &per_cpu(scx_cpu_rqs, cpu);
++	struct scx_task_oem *oem, *tmp;
++	LIST_HEAD(tasks);
++	unsigned long flags;
++	u32 cnt = 0;
++
++	raw_spin_lock_irqsave(&crq->lock, flags);
++	list_for_each_entry_safe(oem, tmp, &crq->local_dsq, node) {
++		list_move_tail(&oem->node, &tasks);
++		oem->dsq_slot = 0;
++		oem->queued_cpu = -1;
++		oem->flags &= ~SCX_TF_QUEUED;
++		if (crq->nr_queued > 0)
++			crq->nr_queued--;
++		if (crq->local_nr_queued > 0)
++			crq->local_nr_queued--;
++		cnt++;
++	}
++	raw_spin_unlock_irqrestore(&crq->lock, flags);
++
++	list_for_each_entry_safe(oem, tmp, &tasks, node) {
++		struct task_struct *p = container_of((u64 *)oem,
++						     struct task_struct,
++						     android_oem_data1[0]);
++		list_del_init(&oem->node);
++		if (scx_active_ops.enqueue) {
++			rcu_read_lock();
++			scx_active_ops.enqueue(p, SCX_ENQ_REENQ);
++			rcu_read_unlock();
++		}
++		if (!(oem->flags & SCX_TF_QUEUED))
++			scx_task_insert_on_cpu(p, cpu, 1, oem->slice,
++					       oem->dsq_vtime, false, 0);
++	}
++	return cnt;
++}
++
++__used noinline u32 scx_bpf_nr_node_ids(void)
++{
++	return nr_node_ids;
++}
++
++__used noinline int scx_bpf_cpu_node(s32 cpu)
++{
++	if (cpu < 0 || cpu >= nr_cpu_ids)
++		return 0;
++	return cpu_to_node(cpu);
++}
++
++__used noinline struct rq *scx_bpf_cpu_rq(s32 cpu)
++{
++	if (cpu < 0 || cpu >= nr_cpu_ids)
++		return NULL;
++	return cpu_rq(cpu);
++}
++
++__used noinline struct rq *scx_bpf_locked_rq(void)
++{
++	return this_rq();
++}
++
++__used noinline struct task_struct *bpf_task_from_pid(s32 pid)
++{
++	struct task_struct *p;
++
++	rcu_read_lock();
++	p = find_task_by_vpid(pid);
++	if (p)
++		get_task_struct(p);
++	rcu_read_unlock();
++
++	return p;
++}
++
++__used noinline struct task_struct *bpf_task_acquire(struct task_struct *p)
++{
++	if (p)
++		get_task_struct(p);
++	return p;
++}
++
++__used noinline void bpf_task_release(struct task_struct *p)
++{
++	if (p)
++		put_task_struct(p);
++}
++
+ __used noinline s32 scx_bpf_select_cpu_dfl(struct task_struct *p, s32 prev_cpu,
+ 					   u64 wake_flags, bool *is_idle)
+ {
+@@ -620,14 +744,20 @@ __used noinline s32 scx_bpf_dsq_nr_queued(u64 dsq_id)
+ 
+ 	if (dsq_id == SCX_DSQ_LOCAL) {
+ 		cpu = raw_smp_processor_id();
+-		return READ_ONCE(per_cpu(scx_cpu_rqs.nr_queued, cpu));
++		return READ_ONCE(per_cpu(scx_cpu_rqs.local_nr_queued, cpu));
++	}
++	if ((dsq_id & SCX_DSQ_LOCAL_ON) == SCX_DSQ_LOCAL_ON) {
++		cpu = (int)(dsq_id & SCX_DSQ_LOCAL_CPU_MASK);
++		if (cpu < 0 || cpu >= nr_cpu_ids)
++			return 0;
++		return READ_ONCE(per_cpu(scx_cpu_rqs.local_nr_queued, cpu));
+ 	}
+ 	idx = scx_find_user_dsq_slot(dsq_id);
+ 	if (idx < 0)
+ 		return 0;
+ 	for_each_online_cpu(cpu) {
+ 		struct scx_cpu_rq *crq = &per_cpu(scx_cpu_rqs, cpu);
+-		tot += READ_ONCE(crq->nr_queued);
++		tot += READ_ONCE(crq->user_nr_queued[idx]);
+ 	}
+ 	return tot;
+ }
+@@ -864,6 +994,34 @@ __used noinline u32 bpf_cpumask_any_and_distribute(const struct cpumask *src1,
+ 	return cpumask_first_and(src1, src2);
+ }
+ 
++__used noinline u32 bpf_cpumask_first(const struct cpumask *cpumask)
++{
++	if (!cpumask)
++		return nr_cpu_ids;
++	return cpumask_first(cpumask);
++}
++
++__used noinline u32 bpf_cpumask_first_zero(const struct cpumask *cpumask)
++{
++	if (!cpumask)
++		return nr_cpu_ids;
++	return cpumask_first_zero(cpumask);
++}
++
++__used noinline void bpf_cpumask_setall(struct bpf_cpumask *cpumask)
++{
++	if (cpumask)
++		cpumask_setall(&cpumask->cpumask);
++}
++
++__used noinline int bpf_cpumask_populate(struct bpf_cpumask *dst, void *src,
++					 size_t src__sz)
++{
++	if (!dst || !src)
++		return -EINVAL;
++	return cpumask_parse_user(src, src__sz, &dst->cpumask);
++}
++
+ __diag_pop();
+ 
+ BTF_SET8_START(bpf_sched_ext_kfunc_ids)
+@@ -892,6 +1050,12 @@ BTF_ID_FLAGS(func, scx_bpf_put_cpumask)
+ BTF_ID_FLAGS(func, scx_bpf_put_idle_cpumask)
+ BTF_ID_FLAGS(func, scx_bpf_test_and_clear_cpu_idle)
+ BTF_ID_FLAGS(func, scx_bpf_pick_idle_cpu)
++BTF_ID_FLAGS(func, scx_bpf_pick_any_cpu)
++BTF_ID_FLAGS(func, scx_bpf_reenqueue_local)
++BTF_ID_FLAGS(func, scx_bpf_nr_node_ids)
++BTF_ID_FLAGS(func, scx_bpf_cpu_node)
++BTF_ID_FLAGS(func, scx_bpf_cpu_rq, KF_RET_NULL)
++BTF_ID_FLAGS(func, scx_bpf_locked_rq)
+ BTF_ID_FLAGS(func, scx_bpf_select_cpu_dfl)
+ BTF_ID_FLAGS(func, bpf_cpumask_test_cpu)
+ BTF_ID_FLAGS(func, scx_bpf_nr_cpu_ids)
+@@ -906,6 +1070,9 @@ BTF_ID_FLAGS(func, scx_bpf_get_online_cpumask)
+ BTF_ID_FLAGS(func, scx_bpf_get_possible_cpumask)
+ BTF_ID_FLAGS(func, scx_bpf_cpu_curr, KF_RET_NULL)
+ BTF_ID_FLAGS(func, scx_bpf_dsq_peek, KF_RET_NULL)
++BTF_ID_FLAGS(func, bpf_task_from_pid, KF_ACQUIRE | KF_RET_NULL)
++BTF_ID_FLAGS(func, bpf_task_acquire, KF_ACQUIRE | KF_RET_NULL)
++BTF_ID_FLAGS(func, bpf_task_release, KF_RELEASE)
+ BTF_ID_FLAGS(func, bpf_rcu_read_lock)
+ BTF_ID_FLAGS(func, bpf_rcu_read_unlock)
+ BTF_ID_FLAGS(func, bpf_cpumask_create, KF_ACQUIRE | KF_RET_NULL)
+@@ -928,6 +1095,10 @@ BTF_ID_FLAGS(func, bpf_cpumask_copy)
+ BTF_ID_FLAGS(func, bpf_cpumask_weight)
+ BTF_ID_FLAGS(func, bpf_cpumask_any_distribute)
+ BTF_ID_FLAGS(func, bpf_cpumask_any_and_distribute)
++BTF_ID_FLAGS(func, bpf_cpumask_first)
++BTF_ID_FLAGS(func, bpf_cpumask_first_zero)
++BTF_ID_FLAGS(func, bpf_cpumask_setall)
++BTF_ID_FLAGS(func, bpf_cpumask_populate)
+ BTF_SET8_END(bpf_sched_ext_kfunc_ids)
+ 
+ static const struct btf_kfunc_id_set bpf_sched_ext_kfunc_set = {
+@@ -958,6 +1129,14 @@ bpf_sched_ext_get_func_proto(enum bpf_func_id func_id,
+ 		return &bpf_get_current_task_proto;
+ 	case BPF_FUNC_get_current_task_btf:
+ 		return &bpf_get_current_task_btf_proto;
++	case BPF_FUNC_get_current_pid_tgid:
++		return &bpf_get_current_pid_tgid_proto;
++	case BPF_FUNC_get_current_uid_gid:
++		return &bpf_get_current_uid_gid_proto;
++	case BPF_FUNC_get_current_comm:
++		return &bpf_get_current_comm_proto;
++	case BPF_FUNC_get_current_cgroup_id:
++		return &bpf_get_current_cgroup_id_proto;
+ 	case BPF_FUNC_probe_read_kernel:
+ 		return &bpf_probe_read_kernel_proto;
+ 	case BPF_FUNC_probe_read_kernel_str:
+@@ -1066,8 +1245,10 @@ static void scx_reset_all_queues(void)
+ 				oem->queued_cpu = -1;
+ 				oem->flags &= ~SCX_TF_QUEUED;
+ 			}
++			crq->user_nr_queued[i] = 0;
+ 		}
+ 		crq->nr_queued = 0;
++		crq->local_nr_queued = 0;
+ 		raw_spin_unlock_irqrestore(&crq->lock, flags);
+ 	}
+ }
+@@ -1107,7 +1288,10 @@ static __nocfi int bpf_sched_ext_reg(void *kdata)
+ 	for_each_process_thread(g, p) {
+ 		struct scx_task_oem *oem = scx_task_data(p);
+ 		if (scx_active_ops.init_task && !(oem->flags & SCX_TF_INITED)) {
+-			struct scx_init_task_args args = { .fork = false };
++			struct scx_init_task_args args = {
++				.fork = false,
++				.cgroup = task_dfl_cgroup(p),
++			};
+ 			scx_active_ops.init_task(p, &args);
+ 			oem->flags |= SCX_TF_INITED;
+ 		}
+@@ -1202,7 +1386,12 @@ __nocfi void scx_enqueue_task_fair(struct rq *rq, struct task_struct *p, int fla
+ 	int cpu = cpu_of(rq);
+ 	u64 enq_flags = 0;
+ 
+-	cpumask_clear_cpu(cpu, &scx_idle_cpumask_storage);
++	if (cpumask_test_and_clear_cpu(cpu, &scx_idle_cpumask_storage) &&
++	    scx_enabled() && scx_active_ops.update_idle) {
++		rcu_read_lock();
++		scx_active_ops.update_idle(cpu, false);
++		rcu_read_unlock();
++	}
+ 
+ 	if (!scx_enabled())
+ 		return;
+@@ -1217,7 +1406,10 @@ __nocfi void scx_enqueue_task_fair(struct rq *rq, struct task_struct *p, int fla
+ 
+ 	rcu_read_lock();
+ 	if (scx_active_ops.init_task && unlikely(!(oem->flags & SCX_TF_INITED))) {
+-		struct scx_init_task_args args = { .fork = false };
++		struct scx_init_task_args args = {
++			.fork = false,
++			.cgroup = task_dfl_cgroup(p),
++		};
+ 		scx_active_ops.init_task(p, &args);
+ 		oem->flags |= SCX_TF_INITED;
+ 	}
+@@ -1252,6 +1444,8 @@ __nocfi void scx_dequeue_task_fair(struct rq *rq, struct task_struct *p, int fla
+ 		scx_active_ops.stopping(p, false);
+ 	if (scx_active_ops.dequeue)
+ 		scx_active_ops.dequeue(p, (flags & DEQUEUE_SLEEP) ? SCX_DEQ_SLEEP : 0);
++	if ((flags & DEQUEUE_SLEEP) && scx_active_ops.quiescent)
++		scx_active_ops.quiescent(p, SCX_DEQ_SLEEP);
+ 	rcu_read_unlock();
+ }
+ 
+@@ -1320,7 +1514,8 @@ __nocfi void scx_replace_next_task_fair(struct rq *rq, struct task_struct **p_ou
+ 	if (!scx_enabled())
+ 		return;
+ 
+-	if ((!list_empty(&crq->user_dsqs[0]) || list_empty(&crq->local_dsq)) &&
++	if ((crq->nr_queued > crq->local_nr_queued ||
++	     list_empty(&crq->local_dsq)) &&
+ 	    scx_active_ops.dispatch) {
+ 		this_cpu_write(scx_dispatch_cpu, cpu);
+ 		rcu_read_lock();
+@@ -1340,6 +1535,8 @@ __nocfi void scx_replace_next_task_fair(struct rq *rq, struct task_struct **p_ou
+ 		oem->flags &= ~SCX_TF_QUEUED;
+ 		if (crq->nr_queued > 0)
+ 			crq->nr_queued--;
++		if (crq->local_nr_queued > 0)
++			crq->local_nr_queued--;
+ 
+ 		if (scx_task_can_be_picked(rq, cand, prev)) {
+ 			next = cand;
+@@ -1401,8 +1598,14 @@ __nocfi void scx_task_tick_fair(struct rq *rq, struct task_struct *curr, int que
+ 
+ void scx_notify_pick_idle(int cpu)
+ {
+-	if (cpu >= 0 && cpu < nr_cpu_ids)
+-		cpumask_set_cpu(cpu, &scx_idle_cpumask_storage);
++	if (cpu >= 0 && cpu < nr_cpu_ids) {
++		if (!cpumask_test_and_set_cpu(cpu, &scx_idle_cpumask_storage) &&
++		    scx_enabled() && scx_active_ops.update_idle) {
++			rcu_read_lock();
++			scx_active_ops.update_idle(cpu, true);
++			rcu_read_unlock();
++		}
++	}
+ }
+ 
+ /* ==========================================================================
+@@ -1470,9 +1673,12 @@ static int __init scx_ext_init(void)
+ 
+ 		raw_spin_lock_init(&crq->lock);
+ 		INIT_LIST_HEAD(&crq->local_dsq);
+-		for (i = 0; i < SCX_MAX_USER_DSQS; i++)
++		for (i = 0; i < SCX_MAX_USER_DSQS; i++) {
+ 			INIT_LIST_HEAD(&crq->user_dsqs[i]);
++			crq->user_nr_queued[i] = 0;
++		}
+ 		crq->nr_queued = 0;
++		crq->local_nr_queued = 0;
+ 		crq->cpuperf_target = 1024;
+ 		per_cpu(scx_in_select_cpu, cpu) = 0;
+ 		per_cpu(scx_dispatch_cpu, cpu) = -1;
+@@ -1480,6 +1686,12 @@ static int __init scx_ext_init(void)
+ 
+ 	ret = register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS,
+ 					&bpf_sched_ext_kfunc_set);
++	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_TRACING,
++					       &bpf_sched_ext_kfunc_set);
++	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_RAW_TRACEPOINT,
++					       &bpf_sched_ext_kfunc_set);
++	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL,
++					       &bpf_sched_ext_kfunc_set);
+ 	if (ret)
+ 		pr_warn("sched_ext: failed to register kfunc set: %d\n", ret);
+ 
+-- 
+2.43.0
+
+

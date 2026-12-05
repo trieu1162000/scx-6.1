@@ -1,0 +1,53 @@
+From f19763616288837624e4dd2a5fa6c01f60199fdc Mon Sep 17 00:00:00 2001
+From: Nhat-Trieu Huynh-Pham <trieu2.huynh@lge.com>
+Date: Wed, 4 Nov 2026 03:35:15 +0900
+Subject: [PATCH 4/7] sched/fair: Preserve original enqueue and dequeue flags
+ for sched_ext hooks
+
+Change-Id: Ib3b93571502a822ad09d41ab263ed1dddac9a4dd
+---
+ kernel/sched/fair.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 44773b9b071a..59b208994d7b 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -6160,6 +6160,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 	struct sched_entity *se = &p->se;
+ 	int idle_h_nr_running = task_has_idle_policy(p);
+ 	int task_new = !(flags & ENQUEUE_WAKEUP);
++	int orig_flags = flags;
+ 	int should_iowait_boost;
+ 
+ 	/*
+@@ -6240,7 +6241,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 
+ enqueue_throttle:
+ 	assert_list_leaf_cfs_rq(rq);
+-	scx_enqueue_task_fair(rq, p, flags);
++	scx_enqueue_task_fair(rq, p, orig_flags);
+ 	hrtick_update(rq);
+ }
+ 
+@@ -6256,6 +6257,7 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 	struct cfs_rq *cfs_rq;
+ 	struct sched_entity *se = &p->se;
+ 	int task_sleep = flags & DEQUEUE_SLEEP;
++	int orig_flags = flags;
+ 	int idle_h_nr_running = task_has_idle_policy(p);
+ 	bool was_sched_idle = sched_idle_rq(rq);
+ 
+@@ -6318,7 +6320,7 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 		rq->next_balance = jiffies;
+ 
+ dequeue_throttle:
+-	scx_dequeue_task_fair(rq, p, flags);
++	scx_dequeue_task_fair(rq, p, orig_flags);
+ 	util_est_update(&rq->cfs, p, task_sleep);
+ 	hrtick_update(rq);
+ }
+-- 
+2.43.0
+
+

@@ -1,0 +1,135 @@
+From 7e39a4e07757deeb783fe4c545edfad8443385cb Mon Sep 17 00:00:00 2001
+From: Nhat-Trieu Huynh-Pham <trieu2.huynh@lge.com>
+Date: Sun, 1 Nov 2026 00:21:20 +0900
+Subject: [PATCH 3/7] sched/fair: Wire CFS wakeup, enqueue, dequeue, fork, and
+ pick hooks to sched_ext
+
+Route wakeup CPU selection (select_task_rq_fair), task fork initialization
+(init_entity_runnable_average), task enqueue/dequeue (enqueue_task_fair,
+dequeue_task_fair), task preemption/switch (put_prev_task_fair), and
+next-task selection (replace_next_task_fair) through sched_ext when an
+active BPF scheduler is attached.
+
+Change-Id: Ic2a388d2b29392d658d78007b3dd966606584881
+---
+ kernel/sched/fair.c | 25 ++++++++++++++++++++++---
+ 1 file changed, 22 insertions(+), 3 deletions(-)
+
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index b2f9c778b07c..44773b9b071a 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -53,6 +53,7 @@
+ #include <linux/sched/cond_resched.h>
+ 
+ #include "sched.h"
++#include <linux/sched/ext.h>
+ #include "stats.h"
+ #include "autogroup.h"
+ 
+@@ -804,8 +805,10 @@ void init_entity_runnable_average(struct sched_entity *se)
+ 	 * Group entities are initialized with zero load to reflect the fact that
+ 	 * nothing has been attached to the task group yet.
+ 	 */
+-	if (entity_is_task(se))
++	if (entity_is_task(se)) {
+ 		sa->load_avg = scale_load_down(se->load.weight);
++		scx_task_fork(task_of(se));
++	}
+ 
+ 	/* when this task enqueue'ed, it will contribute to its cfs_rq's load_avg */
+ }
+@@ -6237,7 +6240,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 
+ enqueue_throttle:
+ 	assert_list_leaf_cfs_rq(rq);
+-
++	scx_enqueue_task_fair(rq, p, flags);
+ 	hrtick_update(rq);
+ }
+ 
+@@ -6315,6 +6318,7 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 		rq->next_balance = jiffies;
+ 
+ dequeue_throttle:
++	scx_dequeue_task_fair(rq, p, flags);
+ 	util_est_update(&rq->cfs, p, task_sleep);
+ 	hrtick_update(rq);
+ }
+@@ -7550,6 +7554,11 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
+ 	if (trace_android_rvh_select_task_rq_fair_enabled() &&
+ 	    !(sd_flag & SD_BALANCE_FORK))
+ 		sync_entity_load_avg(&p->se);
++	if (scx_enabled()) {
++		target_cpu = scx_select_task_rq_fair(p, prev_cpu, wake_flags);
++		if (target_cpu >= 0)
++			return target_cpu;
++	}
+ 	trace_android_rvh_select_task_rq_fair(p, prev_cpu, sd_flag,
+ 			wake_flags, &target_cpu);
+ 	if (target_cpu >= 0)
+@@ -7618,6 +7627,7 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
+ static void migrate_task_rq_fair(struct task_struct *p, int new_cpu)
+ {
+ 	struct sched_entity *se = &p->se;
++	scx_dequeue_task_fair(task_rq(p), p, 0);
+ 
+ 	/*
+ 	 * As blocked tasks retain absolute vruntime the migration needs to
+@@ -7904,7 +7914,7 @@ pick_next_task_fair(struct rq *rq, struct task_struct *prev, struct rq_flags *rf
+ 		goto idle;
+ 
+ #ifdef CONFIG_FAIR_GROUP_SCHED
+-	if (!prev || prev->sched_class != &fair_sched_class)
++	if (!prev || prev->sched_class != &fair_sched_class || scx_enabled())
+ 		goto simple;
+ 
+ 	/*
+@@ -7984,6 +7994,11 @@ pick_next_task_fair(struct rq *rq, struct task_struct *prev, struct rq_flags *rf
+ 	if (prev)
+ 		put_prev_task(rq, prev);
+ 
++	if (scx_enabled()) {
++		scx_replace_next_task_fair(rq, &p, &se, &repick, prev);
++		if (repick)
++			goto done;
++	}
+ 	trace_android_rvh_replace_next_task_fair(rq, &p, &se, &repick, true, prev);
+ 	if (repick)
+ 		goto done;
+@@ -7995,6 +8010,7 @@ pick_next_task_fair(struct rq *rq, struct task_struct *prev, struct rq_flags *rf
+ 	} while (cfs_rq);
+ 
+ 	p = task_of(se);
++	scx_task_picked_fallback(p);
+ 
+ done: __maybe_unused;
+ #ifdef CONFIG_SMP
+@@ -8034,6 +8050,7 @@ done: __maybe_unused;
+ 	 * rq is about to be idle, check if we need to update the
+ 	 * lost_idle_time of clock_pelt
+ 	 */
++	scx_notify_pick_idle(cpu_of(rq));
+ 	update_idle_rq_clock_pelt(rq);
+ 
+ 	return NULL;
+@@ -8056,6 +8073,7 @@ static void put_prev_task_fair(struct rq *rq, struct task_struct *prev)
+ 		cfs_rq = cfs_rq_of(se);
+ 		put_prev_entity(cfs_rq, se);
+ 	}
++	scx_put_prev_task_fair(rq, prev);
+ }
+ 
+ /*
+@@ -12019,6 +12037,7 @@ static void task_tick_fair(struct rq *rq, struct task_struct *curr, int queued)
+ 	check_update_overutilized_status(task_rq(curr));
+ 
+ 	task_tick_core(rq, curr);
++	scx_task_tick_fair(rq, curr, queued);
+ }
+ 
+ /*
+-- 
+2.43.0
+
+

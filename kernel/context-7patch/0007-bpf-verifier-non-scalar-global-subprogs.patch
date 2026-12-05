@@ -1,0 +1,59 @@
+From f854eab8c1f5aea0aeabb5d8cd6405ed2e8cb166 Mon Sep 17 00:00:00 2001
+From: Nhat-Trieu Huynh-Pham <trieu2.huynh@lge.com>
+Date: Wed, 4 Nov 2026 05:32:59 +0900
+Subject: [PATCH 7/7] bpf/verifier: Verify non-scalar global subprogs inline as
+ static on 6.1
+
+Linux 6.1's btf_prepare_func_args() only supports BTF_FUNC_GLOBAL
+subprogs with scalar return types and scalar/PTR_TO_CTX parameters.
+
+Downgrade non-EXT global subprogs (i > 0) that return void or pointers
+or take non-ctx pointer arguments, as well as BPF_PSEUDO_FUNC callbacks,
+to BTF_FUNC_STATIC so the verifier validates them inline at each call
+site.
+
+Change-Id: I4daade6902d5b0889745fae0f81652979a2707a4
+---
+ kernel/bpf/verifier.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/kernel/bpf/verifier.c b/kernel/bpf/verifier.c
+index 56822c326f6f..6dacad603cfb 100644
+--- a/kernel/bpf/verifier.c
++++ b/kernel/bpf/verifier.c
+@@ -10632,6 +10632,8 @@ static int check_ld_imm(struct bpf_verifier_env *env, struct bpf_insn *insn)
+ 			verbose(env, "missing btf func_info\n");
+ 			return -EINVAL;
+ 		}
++		if (aux->func_info_aux[subprogno].linkage == BTF_FUNC_GLOBAL)
++			aux->func_info_aux[subprogno].linkage = BTF_FUNC_STATIC;
+ 		if (aux->func_info_aux[subprogno].linkage != BTF_FUNC_STATIC) {
+ 			verbose(env, "callback function not static\n");
+ 			return -EINVAL;
+@@ -11331,6 +11333,23 @@ static int check_btf_func(struct bpf_verifier_env *env,
+ 		ret_type = btf_type_skip_modifiers(btf, func_proto->type, NULL);
+ 		scalar_return =
+ 			btf_type_is_small_int(ret_type) || btf_is_any_enum(ret_type);
++		if (i && info_aux[i].linkage == BTF_FUNC_GLOBAL &&
++		    prog->type != BPF_PROG_TYPE_EXT) {
++			const struct btf_param *args =
++				(const struct btf_param *)(func_proto + 1);
++			u32 j, nargs = btf_type_vlen(func_proto);
++			bool can_be_global = btf_type_is_int(ret_type) ||
++					     btf_is_any_enum(ret_type);
++
++			for (j = 0; can_be_global && j < nargs; j++) {
++				const struct btf_type *at =
++					btf_type_skip_modifiers(btf, args[j].type, NULL);
++				if (!btf_type_is_int(at) && !btf_is_any_enum(at))
++					can_be_global = false;
++			}
++			if (!can_be_global)
++				info_aux[i].linkage = BTF_FUNC_STATIC;
++		}
+ 		if (i && !scalar_return && env->subprog_info[i].has_ld_abs) {
+ 			verbose(env, "LD_ABS is only allowed in functions that return 'int'.\n");
+ 			goto err_free;
+-- 
+2.43.0
+

@@ -886,7 +886,10 @@ s32 init_sys_stat(u64 now)
 			sys_stat.nr_active_cpdoms++;
 	}
 
-#ifndef SCX_FCP_ANDROID_61
+#ifdef SCX_FCP_ANDROID_61
+	reinit_active_cpumask_for_performance();
+	update_thr_perf_cri();
+#else
 	timer = bpf_map_lookup_elem(&update_timer, &key);
 	if (!timer) {
 		scx_bpf_error("Failed to lookup update timer");
